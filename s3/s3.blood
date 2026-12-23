@@ -74,6 +74,8 @@ pub layer Bucket(move config: Config): objstore.Backend
         let bare = etag.clone()
         while bare.starts_with("\"") { bare = bare[1..].clone() }
         while bare.ends_with("\"") { bare = bare[..bare.len() - 1].clone() }
+        // No object has an empty ETag. MinIO would take one for no condition and overwrite, which Go's version allows.
+        if bare.is_empty() { return false }
         // Ceph compares the header with the bare value, and AWS accepts either.
         let sent = if config.quote_etags { "\"$bare\"" } else { bare }
         put_conditional(config, target, "put-if-match", key, data, ("if-match", sent), options)?
