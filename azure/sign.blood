@@ -1,0 +1,30 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace azure
+
+/// The `Authorization` header of one request, by Azure's Shared Key scheme.
+///
+/// `path` and `query` are as sent, already escaped and with the query sorted by name. `headers` have lower-case names.
+fn authorization(target: Target, method: str, path: str, query: str, headers: [(str, str)], length: u64) -> str {
+    let text = method.clone()
+    for name in ["", "", "content-length", "", "content-type", "", "", "if-match", "if-none-match", "", ""] {
+        text.push("\n")
+        if name == "content-length" && length > 0 { text.push("$length") }
+        for h in headers { if h.0 == name { text.push(h.1) } }
+    }
+    text.push("\n")
+    let own = [h.clone() for h in headers if h.0.starts_with("x-ms-")]
+    own.sort_by { a, b => a.0.cmp(b.0) }
+    for h in own { text.push("${h.0}:${h.1}\n") }
+    text.push("/${target.config.account}$path")
+    if !query.is_empty() {
+        for part in query.split("&") {
+            let at = part.find("=") ?? part.len()
+            let value = ""
+            if at < part.len() { std.url.decode_component(part[at + 1..], mut value) ?? () }
+            text.push("\n${part[..at]}:$value")
+        }
+    }
+    let mac = std.crypto.HmacSha256.new(target.key)
+    mac.update(text)
+    "SharedKey ${target.config.account}:${std.enc.base64_str(mac.finish(), .Standard)}"
+}

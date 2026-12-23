@@ -1,0 +1,338 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace azure.tests
+
+/// Gives `replies` in order, and the last one from then on. The stub below it records the requests.
+layer Script(move replies: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    let at: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let i = at.with { mut n => { n += 1; n - 1 } }
+        http.ClientStubCtrl.set_default_reply(.Some(replies[std.num.min(i, replies.len() - 1)].clone()))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+fn config() -> azure.Config {
+    azure.Config { url: "http://store/acct/box", account: "acct", key: "c2VjcmV0", max_backoff: std.time.millis(1) }
+}
+
+fn answer(status: u16, headers: [(str, str)], body: str) -> http.StubReply {
+    let all = http.ClientHeaders.new()
+    for h in headers { all.set(h.0, h.1) ?? () }
+    .Ok { status, headers: all, body: std.bytes.of_str(body) }
+}
+
+fn refusal(status: u16, code: str) -> http.StubReply {
+    answer(status, [("x-ms-error-code", code.clone())], "<Error><Code>$code</Code><Message>fixture</Message></Error>")
+}
+
+/// A 200 whose body stops after `sent`.
+fn cut(sent: str) -> http.StubReply {
+    let all = http.ClientHeaders.new()
+    all.set("Content-Length", "10") ?? ()
+    .BodyErr { status: 200, headers: all, prefix: std.bytes.of_str(sent), kind: .Transport { detail: "connection reset" } }
+}
+
+fn listing(blobs: str, marker: str) -> http.StubReply {
+    answer(200, [], "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?><EnumerationResults><Blobs>$blobs</Blobs><NextMarker>$marker</NextMarker></EnumerationResults>")
+}
+
+fn blob(key: str, size: u64) -> str {
+    "<Blob><Name>$key</Name><Properties><Content-Length>$size</Content-Length><Last-Modified>Mon, 30 Nov 2026 01:02:03 GMT</Last-Modified></Properties></Blob>"
+}
+
+/// Each request as `METHOD URL`, without the endpoint.
+fn sent() -> Vec<str> needs { http.ClientStubCtrl } {
+    [r.url.replace("http://store", "${http.method_name(r.method)} ") for r in http.ClientStubCtrl.requests()]
+}
+
+fn sent_header(i: u64, name: str) -> str needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.requests()[i].headers.get(name) ?? ""
+}
+
+fn kind<T>(r: Result<T, objstore.Error>) -> Option<objstore.Kind> { if r is .Err(e) { .Some(e.kind) } else { .None } }
+
+test "a conditional write is sent again only if nothing was written" {
+    for (status, again) in [(429u16, true), (500, false), (503, false), (408, false)] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([refusal(status, "ServerBusy"), answer(201, [], "")]) } {
+                provide { azure.Container(config()) } {
+                    assert (try objstore.put_if_match("k", [1], "\"old\"")).is_ok() == again
+                    assert http.ClientStubCtrl.request_count() == (if again { 2 } else { 1 })
+                    // A reused connection could send it twice.
+                    assert sent_header(0, "Connection") == "close" && sent_header(0, "If-Match") == "\"old\""
+                }
+            }
+        }
+    }
+}
+
+test "other requests are sent again after a passing failure" {
+    for status in [408u16, 429, 500, 502, 503, 504] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([refusal(status, "ServerBusy"), answer(201, [], "")]) } {
+                provide { azure.Container(config()) } {
+                    objstore.put("k", [1])?
+                    assert http.ClientStubCtrl.request_count() == 2 && sent_header(0, "Connection") == ""
+                }
+            }
+        }
+    }
+}
+
+test "attempts sets how often a request is sent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([refusal(503, "ServerBusy")]) } {
+            provide { azure.Container(azure.Config { attempts: 2, ..config() }) } {
+                assert (try objstore.get("k")).is_err() && http.ClientStubCtrl.request_count() == 2
+            }
+        }
+    }
+}
+
+test "only a failed condition means another writer won" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+            refusal(409, "BlobAlreadyExists"), refusal(412, "ConditionNotMet"), refusal(404, "BlobNotFound"),
+            refusal(409, "BlobAlreadyExists"), refusal(409, "BlobBeingRehydrated"), refusal(404, "ContainerNotFound"),
+            refusal(403, "AuthorizationFailure"),
+        ]) } {
+            provide { azure.Container(config()) } {
+                assert !objstore.put_if_absent("k", [1])? && sent_header(0, "If-None-Match") == "*"
+                assert !objstore.put_if_match("k", [1], "e")? && !objstore.put_if_match("k", [1], "e")?
+                assert kind(try objstore.put_if_match("k", [1], "e")) == .Some(.Conflict)
+                assert kind(try objstore.put_if_absent("k", [1])) == .Some(.Conflict)
+                assert kind(try objstore.put_if_match("k", [1], "e")) == .Some(.NotFound)
+                assert kind(try objstore.put_if_match("k", [1], "e")) == .Some(.AccessDenied)
+                // No blob has an empty ETag.
+                assert !objstore.put_if_match("k", [1], "")? && http.ClientStubCtrl.request_count() == 7
+            }
+        }
+    }
+}
+
+test "a lease in the way is not a lost race" {
+    for code in ["LeaseIdMissing", "LeaseLost", "LeaseIdMismatchWithBlobOperation"] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([refusal(412, code)]) } {
+                provide { azure.Container(config()) } {
+                    assert (try objstore.put_if_match("k", [1], "e")) is .Err(e) && e.kind == .Other && e.message.contains("ERROR CODE: $code")
+                }
+            }
+        }
+    }
+}
+
+test "a KMS key is refused and not ignored" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([answer(201, [], "")]) } {
+            provide { azure.Container(config()) } {
+                assert kind(try objstore.put("k", [1], objstore.Options { kms_key: "mine" })) == .Some(.Unsupported)
+                assert http.ClientStubCtrl.request_count() == 0
+            }
+        }
+    }
+}
+
+test "a request without a key is never sent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([answer(202, [], "")]) } {
+            provide { azure.Container(config()) } {
+                assert kind(try objstore.delete("")) == .Some(.InvalidKey) && kind(try objstore.put("", [1])) == .Some(.InvalidKey)
+                assert kind(try objstore.get("")) == .Some(.InvalidKey) && http.ClientStubCtrl.request_count() == 0
+            }
+        }
+    }
+}
+
+test "get_if_changed is one conditional request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+            answer(304, [], ""), answer(200, [("ETag", "\"new\"")], ""), refusal(404, "BlobNotFound"), answer(304, [], ""),
+        ]) } {
+            provide { azure.Container(config()) } {
+                assert objstore.get_if_changed("k", "\"old\"")?.is_none() && sent_header(0, "If-None-Match") == "\"old\""
+                // An empty blob is not an unchanged one.
+                assert objstore.get_if_changed("k", "\"old\"")? is .Some(o) && o.data.is_empty() && o.etag == "\"new\""
+                assert kind(try objstore.get_if_changed("k", "\"old\"")) == .Some(.NotFound)
+                // Nobody asked whether it changed.
+                assert (try objstore.get_if_changed("k", "")).is_err() && http.ClientStubCtrl.request_count() == 4
+            }
+        }
+    }
+}
+
+test "get_range takes only the range it asked for" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+            answer(206, [("Content-Range", "bytes 2-5/10"), ("Content-Length", "4")], "2345"),
+            answer(206, [("Content-Range", "bytes 2-3/10"), ("Content-Length", "2")], "23"),
+            answer(206, [("Content-Range", "bytes 3-6/10"), ("Content-Length", "4")], "3456"),
+            answer(206, [("Content-Range", "bytes 10-9/10"), ("Content-Length", "0")], ""),
+            answer(206, [("Content-Range", "bytes 2-5/10"), ("Content-Length", "3")], "234"),
+            answer(200, [("Content-Length", "10")], "0123456789"),
+            refusal(416, "InvalidRange"),
+        ]) } {
+            provide { azure.Container(config()) } {
+                assert objstore.get_range("k", 2, 4)? == std.bytes.of_str("2345") && sent_header(0, "x-ms-range") == "bytes=2-5"
+                for _ in 0u64..6 { assert kind(try objstore.get_range("k", 2, 4)) == .Some(.Range) }
+                assert http.ClientStubCtrl.request_count() == 7
+            }
+        }
+    }
+}
+
+test "a body cut short is read again" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([cut("012"), answer(200, [("Content-Length", "10")], "0123456789"), cut("")]) } {
+            provide { azure.Container(config()) } {
+                assert objstore.get("k")? == std.bytes.of_str("0123456789") && http.ClientStubCtrl.request_count() == 2
+                let failed = (try objstore.get_if_changed("k", "")).err()
+                assert failed is .Some(e) && e.message == "store: get-if-changed k: unexpected EOF" && http.ClientStubCtrl.request_count() == 6
+            }
+        }
+    }
+}
+
+test "a page skips to its cursor and knows whether more remain" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([listing("${blob("p/a", 5)}${blob("p/b&amp;b", 12)}", ""), listing("${blob("p/a", 5)}${blob("p/b&amp;b", 12)}", "")]) } {
+            provide { azure.Container(config()) } {
+                let first = objstore.list_meta_page("p/", "", 1)?
+                assert first.next == "p/a" && first.items.len() == 1 && first.items[0].key == "p/a" && first.items[0].size == 5
+                assert first.items[0].modified == std.time.parse_rfc3339("2026-11-30T01:02:03Z")?
+                let last = objstore.list_meta_page("p/", "p/a", 10)?
+                assert last.next == "" && last.items.len() == 1 && last.items[0].key == "p/b&b" && last.items[0].size == 12
+            }
+        }
+    }
+}
+
+test "listings follow the server's marker" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+            listing(blob("a", 1), "2!x/="), listing(blob("b", 1), ""),
+            listing("<BlobPrefix><Name>a/</Name></BlobPrefix>${blob("loose", 1)}", "m"), listing("", "n"),
+            listing("<BlobPrefix><Name>b/</Name></BlobPrefix><BlobPrefix><Name>c/</Name></BlobPrefix>", ""),
+        ]) } {
+            provide { azure.Container(config()) } {
+                assert objstore.list("")? == ["a", "b"]
+                let page = objstore.list_prefixes_page("", "a/", 1)?
+                assert page.items == ["b/"] && page.next == "b/" && http.ClientStubCtrl.request_count() == 5
+                assert sent()[1] == "GET /acct/box?comp=list&marker=2%21x%2F%3D&maxresults=1000&restype=container"
+                assert sent()[2] == "GET /acct/box?comp=list&delimiter=%2F&maxresults=1000&restype=container"
+            }
+        }
+    }
+}
+
+test "an answer that isn't a listing is not an empty container" {
+    for body in ["", "<html/>", "<EnumerationResults><Blobs>", "<EnumerationResults><Blobs><Blob><Name>k</Name><Properties><Content-Length>x</Content-Length></Properties></Blob></Blobs></EnumerationResults>"] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([answer(200, [], body)]) } {
+                provide { azure.Container(config()) } {
+                    assert (try objstore.list("")).is_err()
+                }
+            }
+        }
+    }
+}
+
+test "deletes forgive a missing blob but not a missing container" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([refusal(404, "BlobNotFound"), refusal(404, "ContainerNotFound"), refusal(403, "AuthorizationFailure")]) } {
+            provide { azure.Container(config()) } {
+                objstore.delete("k")?
+                assert kind(try objstore.delete("k")) == .Some(.NotFound)
+                let failed = (try objstore.delete_many(["one", "two", "three"])).err()
+                assert failed is .Some(e) && [f.key.clone() for f in e.failures] == ["one", "two", "three"]
+                    && e.failures[2].error.kind == .AccessDenied && !e.failures[2].unattempted
+                assert http.ClientStubCtrl.request_count() == 5
+            }
+        }
+    }
+}
+
+test "ensure_bucket creates only a missing container" {
+    for (first, then, requests, fine) in [("ContainerNotFound", "ContainerAlreadyExists", 2u64, true), ("ContainerNotFound", "ContainerBeingDeleted", 2, false), ("Other", "ContainerAlreadyExists", 1, false)] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([refusal(404, first), refusal(409, then)]) } {
+                provide { azure.Container(config()) } {
+                    assert (try objstore.ensure_bucket()).is_ok() == fine && http.ClientStubCtrl.request_count() == requests
+                }
+            }
+        }
+    }
+}
+
+test "drop_bucket is fine when the container is already gone" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([refusal(404, "ContainerNotFound"), refusal(403, "AuthorizationFailure")]) } {
+            provide { azure.Container(config()) } {
+                objstore.drop_bucket()?
+                assert sent() == ["DELETE /acct/box?restype=container"] && kind(try objstore.drop_bucket()) == .Some(.AccessDenied)
+            }
+        }
+    }
+}
+
+test "a shared access signature goes in the URL" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([answer(200, [], ""), listing("", "")]) } {
+            provide { azure.Container(azure.Config { url: "http://store/acct/box", sas: "sv=1&sig=x%3D" }) } {
+                let _ = objstore.get("a b/c")?
+                let _ = objstore.list("")?
+                assert sent() == ["GET /acct/box/a%20b%2Fc?sv=1&sig=x%3D", "GET /acct/box?comp=list&maxresults=1000&restype=container&sv=1&sig=x%3D"]
+                assert sent_header(0, "Authorization") == ""
+            }
+        }
+    }
+}
+
+test "errors read as Go's do" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([refusal(404, "BlobNotFound"), answer(412, [], "")]) } {
+            provide { azure.Container(config()) } {
+                // Copied from what Go's package printed for the same answers.
+                let line = "--------------------------------------------------------------------------------"
+                let first = (try objstore.get("k")).err()
+                assert first is .Some(e) && e.message == "store: get k: store: object not found: store: get-with-etag k: store: object not found: store: get-if-changed k: store: object not found: GET http://store/acct/box/k\n$line\nRESPONSE 404: 404 Not Found\nERROR CODE: BlobNotFound\n$line\n<Error><Code>BlobNotFound</Code><Message>fixture</Message></Error>\n$line\n"
+                let second = (try objstore.put("k", [1])).err()
+                assert second is .Some(e) && e.message == "store: put k: store: upload k: PUT http://store/acct/box/k\n$line\nRESPONSE 412: 412 Precondition Failed\nERROR CODE UNAVAILABLE\n$line\nResponse contained no body\n$line\n"
+            }
+        }
+    }
+}
+
+test "a config that makes no sense is refused" {
+    for (bad, want) in [
+        (azure.Config { url: "store/box", ..config() }, "azure/blob: invalid container URL \"store/box\""),
+        (azure.Config { url: "http://store", ..config() }, "azure/blob: invalid container URL \"http://store\""),
+        (azure.Config { url: "http://store/box?sig=x", ..config() }, "azure/blob: invalid container URL \"http://store/box?sig=x\""),
+        (azure.Config { key: "", ..config() }, "azure/blob: an account needs a key and a key an account"),
+        (azure.Config { key: "?", ..config() }, "azure/blob: the account key isn't base64"),
+        (azure.Config { sas: "sig=x", ..config() }, "azure/blob: a key and a shared access signature exclude each other"),
+    ] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let made = try { provide { azure.Container(bad.clone()) } { () } }
+            assert (if made is .Err(e) { e.message.clone() } else { "" }) == want
+        }
+    }
+}
+
+/// Needs Azurite with the account `objstore`: `OBJSTORE_TEST_AZURE=http://127.0.0.1:10000`.
+test "an emulator passes the conformance checks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let endpoint = std.sys.Env.var("OBJSTORE_TEST_AZURE") ?? ""
+        if endpoint.is_empty() { return }
+        provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+            let url = "$endpoint/objstore/blood-azure-${std.sys.Clock.wall().ns}"
+            // This key is only for the disposable emulator.
+            provide { azure.Container(azure.Config { url, account: "objstore", key: "b2Jqc3RvcmUtZW11bGF0b3Itbm90LXNlY3JldA==" }) } {
+                objstore.ensure_bucket()?
+                objstore.conformance.all()?
+                objstore.drop_bucket()?
+            }
+        }
+    }
+}

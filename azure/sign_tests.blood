@@ -1,0 +1,29 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace azure
+
+test "signatures match those of Go's SDK" {
+    let key = "b2Jqc3RvcmUtZW11bGF0b3Itbm90LXNlY3JldA=="
+    let target = Target.of(Config { url: "http://127.0.0.1:19558/objstore/ok", account: "objstore", key })?
+    // Requests that Go sent to a recording server.
+    assert authorization(target, "GET", "/objstore/ok/k", "", [
+        ("x-ms-date", "Wed, 23 Dec 2026 22:19:40 GMT"), ("x-ms-range", "bytes=10-29"), ("x-ms-version", "2026-12-06"),
+    ], 0) == "SharedKey objstore:XJLIAu/DxL4DVOZQ678Qs7vLVkHRvx5/66fXLRjDv/I="
+    assert authorization(target, "GET", "/objstore/ok/k", "", [
+        ("if-none-match", "\"5\""), ("x-ms-date", "Wed, 23 Dec 2026 22:19:40 GMT"), ("x-ms-version", "2026-12-06"),
+    ], 0) == "SharedKey objstore:3zivpuhPiAixZKQO1SBpIx0+++6pl6/mHBEP2quvps4="
+    assert authorization(target, "PUT", "/objstore/ok/k", "", [
+        ("content-type", "application/octet-stream"), ("if-match", "\"5\""), ("x-ms-blob-cache-control", ""), ("x-ms-blob-content-type", ""), ("x-ms-blob-type", "BlockBlob"), ("x-ms-date", "Wed, 23 Dec 2026 22:19:40 GMT"), ("x-ms-version", "2026-12-06"),
+    ], 1) == "SharedKey objstore:oFkPZxxKzRq1My9/U5RrKoI6fMt5ORTq0oh5KzaxcfA="
+    assert authorization(target, "PUT", "/objstore/ok/k", "", [
+        ("content-type", "application/octet-stream"), ("x-ms-blob-cache-control", ""), ("x-ms-blob-content-type", ""), ("x-ms-blob-type", "BlockBlob"), ("x-ms-date", "Wed, 23 Dec 2026 22:19:40 GMT"), ("x-ms-version", "2026-12-06"),
+    ], 0) == "SharedKey objstore:3y/1GMXzSKHvEiN0eZpicMff6yWnBS3fJ9INyOFZ6CE="
+    assert authorization(target, "GET", "/objstore/ok", "comp=list&delimiter=%2F&maxresults=1000&prefix=p%2F&restype=container", [
+        ("x-ms-date", "Wed, 23 Dec 2026 22:19:40 GMT"), ("x-ms-version", "2026-12-06"),
+    ], 0) == "SharedKey objstore:zrkA0lF3+S/p18xfLhWOLlZCJWveM5HkQSXoX+OOUqY="
+    assert authorization(target, "GET", "/objstore/paged", "comp=list&marker=2%21x%2F%3D&maxresults=1000&prefix=p%2F&restype=container", [
+        ("x-ms-date", "Wed, 23 Dec 2026 22:19:40 GMT"), ("x-ms-version", "2026-12-06"),
+    ], 0) == "SharedKey objstore:EnA9IAC5NK69UyLJXRThga/0r4x8ly6kZODmJdzgNIk="
+    assert authorization(target, "DELETE", "/objstore/ok", "restype=container", [
+        ("x-ms-date", "Wed, 23 Dec 2026 22:19:40 GMT"), ("x-ms-version", "2026-12-06"),
+    ], 0) == "SharedKey objstore:kne7jjuP53qplf6nY4UrKfKATHZIrCZgDGFlTYN3x88="
+}

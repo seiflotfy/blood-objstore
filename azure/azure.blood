@@ -1,0 +1,464 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+
+/// Azure block blobs for `objstore`.
+///
+/// Azure's listings can't start at a key. A page after some key reads every page before it, so prefer the whole
+/// listings, `objstore.list` and its siblings, which read each page once.
+namespace azure
+
+/// From 2021-02-12 on, listings percent-encode names that hold characters XML can't.
+const API_VERSION: str = "2020-10-02"
+
+pub struct Config {
+    /// `https://ACCOUNT.blob.core.windows.net/CONTAINER`.
+    pub url: str
+    /// The storage account and its access key, in base64 as Azure shows it. Leave both empty to use `sas`.
+    pub account: str = ""
+    pub key: str = ""
+    /// A shared access signature: the part of its URL after the `?`.
+    pub sas: str = ""
+    /// The limit for each attempt at a request.
+    pub timeout_ms: u64 = 60_000
+    /// How often to send a request in all.
+    pub attempts: u64 = 4
+    pub max_backoff: std.time.Duration = std.time.seconds(60)
+}
+
+/// The container that `given` names, as an `objstore.Backend`. Fails if `given` makes no sense.
+///
+/// Requests go through the `http.Client` you provide, which decides whether plain `http://` and private addresses are
+/// allowed and how many connections stay open.
+pub layer Container(move given: Config): objstore.Backend
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { objstore.Error } {
+    let target: Target = Target.of(given)?
+    fn put(key: str, data: [u8], options: objstore.Options) fails { objstore.Error } {
+        let _ = upload(target, key, data, .None, options) catch { f => fail f.at("put", key).error() }
+    }
+    fn put_if_absent(key: str, data: [u8], options: objstore.Options) -> bool fails { objstore.Error } {
+        upload(target, key, data, .Some(("if-none-match", "*")), options) catch { f => fail f.at("put-if-absent", key).error() }
+    }
+    fn put_if_match(key: str, data: [u8], etag: str, options: objstore.Options) -> bool fails { objstore.Error } {
+        if etag.is_empty() { return false }
+        upload(target, key, data, .Some(("if-match", etag.clone())), options) catch { f => fail f.at("put-if-match", key).error() }
+    }
+    fn get(key: str, options: objstore.Options) -> Vec<u8> fails { objstore.Error } {
+        let answer = read(target, key, "") catch {
+            f => fail f.at("get-if-changed", key).at("get-with-etag", key).at("get", key).error()
+        }
+        answer.body
+    }
+    fn get_range(key: str, offset: u64, length: u64, options: objstore.Options) -> Vec<u8> fails { objstore.Error } {
+        let answer = send(target, Request { method: .Get, key: key.clone(), range: .Some((offset, length)) }) catch {
+            // Whichever way the range failed, what Azure said about it adds nothing.
+            f => if f.kind == .Range || f.status == 416 { fail objstore.Error.new("get-range", key, .Range) } else {
+                fail f.at("new-reader", key).error()
+            }
+        }
+        answer.body
+    }
+    fn get_with_etag(key: str, options: objstore.Options) -> objstore.Object fails { objstore.Error } {
+        let answer = read(target, key, "") catch { f => fail f.at("get-if-changed", key).at("get-with-etag", key).error() }
+        objstore.Object { etag: answer.header("ETag") ?? "", data: answer.body }
+    }
+    fn get_if_changed(key: str, etag: str, options: objstore.Options) -> Option<objstore.Object> fails { objstore.Error } {
+        let answer = read(target, key, etag) catch {
+            f => if f.status == 304 && !etag.is_empty() { return .None } else { fail f.at("get-if-changed", key).error() }
+        }
+        .Some(objstore.Object { etag: answer.header("ETag") ?? "", data: answer.body })
+    }
+    fn list_page(prefix: str, after: str, limit: u64, options: objstore.Options) -> objstore.Page<str> fails { objstore.Error } {
+        let page = blobs(target, prefix, after, limit) catch { f => fail f.at("list-page", prefix).error() }
+        objstore.Page { items: [o.key.clone() for o in page.items], next: page.next.clone() }
+    }
+    fn list_meta_page(prefix: str, after: str, limit: u64, options: objstore.Options) -> objstore.Page<objstore.ObjectMeta>
+        fails { objstore.Error } {
+        blobs(target, prefix, after, limit) catch { f => fail f.at("list-meta-page", prefix).error() }
+    }
+    fn list_prefixes_page(prefix: str, after: str, limit: u64, options: objstore.Options) -> objstore.Page<str>
+        fails { objstore.Error } {
+        prefixes(target, prefix, after, limit) catch { f => fail f.at("list-prefixes-page", prefix).error() }
+    }
+    fn list(prefix: str, options: objstore.Options) -> Vec<str> fails { objstore.Error } {
+        let all = blobs(target, prefix, "", std.u64.MAX) catch { f => fail f.at("list", prefix).error() }
+        [o.key.clone() for o in all.items]
+    }
+    fn list_meta(prefix: str, options: objstore.Options) -> Vec<objstore.ObjectMeta> fails { objstore.Error } {
+        let all = blobs(target, prefix, "", std.u64.MAX) catch { f => fail f.at("list-meta", prefix).error() }
+        all.items
+    }
+    fn list_prefixes(prefix: str, options: objstore.Options) -> Vec<str> fails { objstore.Error } {
+        let all = prefixes(target, prefix, "", std.u64.MAX) catch { f => fail f.at("list-prefixes", prefix).error() }
+        all.items
+    }
+    fn delete(key: str, options: objstore.Options) fails { objstore.Error } { delete_one(target, key)? }
+    fn delete_many(keys: [str], options: objstore.Options) fails { objstore.DeleteError } {
+        let failures: Vec<objstore.DeleteFailure> = []
+        for key in keys {
+            let unattempted = std.tasks.scope_cancelled()
+            let error = if unattempted { objstore.Error.new("delete", key, .Cancelled) }
+                else if (try delete_one(target, key)) is .Err(e) { e }
+                else { continue }
+            failures.push(objstore.DeleteFailure { key: key.clone(), error, unattempted })
+        }
+        if failures.len() > 0 { fail objstore.DeleteError { failures } }
+    }
+    fn ensure_bucket() fails { objstore.Error } {
+        let head = try send(target, Request { method: .Get, query: CONTAINER })
+        let .Err(missing) = head else { return }
+        if missing.code != "ContainerNotFound" { fail missing.at("head-bucket", target.url).error() }
+        let _ = send(target, Request { method: .Put, query: CONTAINER }) catch {
+            f => if f.code == "ContainerAlreadyExists" { return } else { fail f.at("create-bucket", target.url).error() }
+        }
+    }
+    fn drop_bucket() fails { objstore.Error } {
+        let _ = send(target, Request { method: .Delete, query: CONTAINER }) catch {
+            f => if f.code == "ContainerNotFound" { return } else { fail f.at("drop-bucket", target.url).error() }
+        }
+    }
+}
+
+/// Marks a request as about the container.
+const CONTAINER: str = "restype=container"
+
+/// A checked `Config`.
+struct Target {
+    config: Config
+    /// The container's URL, without a slash at the end.
+    url: str
+    /// `url` without the scheme and host, as signed.
+    path: str
+    key: Vec<u8>
+}
+
+fn Target.of(config: Config) -> Target fails { objstore.Error } {
+    let url = config.url.clone()
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    let parts = http.parse_url(url) catch { _ => fail bad_config("invalid container URL \"${config.url}\"") }
+    if parts.target == "/" || parts.target.contains("?") { fail bad_config("invalid container URL \"${config.url}\"") }
+    if config.account.is_empty() != config.key.is_empty() { fail bad_config("an account needs a key and a key an account") }
+    if !config.key.is_empty() && !config.sas.is_empty() { fail bad_config("a key and a shared access signature exclude each other") }
+    let key = std.enc.base64_decode_vec(config.key, .Standard) catch { _ => fail bad_config("the account key isn't base64") }
+    Target { config: config.clone(), url, path: parts.target.clone(), key }
+}
+
+fn bad_config(why: str) -> objstore.Error { objstore.Error { kind: .Other, message: "azure/blob: $why" } }
+
+/// Why a request failed. `text` reads as Go's SDK would put it.
+struct Failure {
+    kind: objstore.Kind = .Other
+    /// 0 if no answer came.
+    status: u16 = 0
+    code: str = ""
+    text: str
+}
+
+/// `f` as `op` on `key` reports it. Go adds this once for each function the failure passes through.
+fn Failure.at(f: Failure, op: str, key: str) -> Failure {
+    let known: Option<objstore.Kind> = match f.status {
+        403 => .Some(.AccessDenied),
+        404 => .Some(.NotFound),
+        416 => .Some(.Range),
+        _ => .None,
+    }
+    let text = if known is .Some(k) { "${k.text()}: ${f.text}" } else { f.text }
+    Failure { kind: known ?? f.kind, text: "store: $op $key: $text", ..f.clone() }
+}
+
+fn Failure.error(f: Failure) -> objstore.Error { objstore.Error { kind: f.kind, message: f.text.clone() } }
+
+/// One request about a blob, or about the container if `key` is empty.
+struct Request {
+    method: http.Method
+    key: str = ""
+    /// Escaped, and sorted by name.
+    query: str = ""
+    /// Lower-case names.
+    headers: Vec<(str, str)> = []
+    body: Vec<u8> = []
+    /// The bytes a GET asks for: offset and length.
+    range: Option<(u64, u64)> = .None
+    /// The write has a condition, so sent again it could meet itself.
+    conditional: bool = false
+}
+
+/// Sends `request`, again if that may help, and returns a successful answer with its whole body.
+fn send(target: Target, request: Request) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    loop (attempt: u64 = 1) {
+        let failed = match (try attempt_once(target, request)) {
+            .Ok(answer) => return answer,
+            .Err(e) => e,
+        }
+        // A conditional write that failed may have landed. Sent again, it would find itself and report a won race as
+        // lost, which Go's version does. A 429 is safe, since it means that nothing was written.
+        let again = match failed.status {
+            429 => true,
+            0 | 408 | 500 | 502 | 503 | 504 => !request.conditional,
+            _ => false,
+        }
+        if failed.kind != .Other || !again || attempt >= target.config.attempts { fail failed }
+        objstore.backoff("", "", attempt - 1, target.config.max_backoff) catch {
+            e => fail Failure { kind: e.kind, text: e.kind.text() }
+        }
+        continue(attempt + 1)
+    }
+}
+
+fn attempt_once(target: Target, request: Request) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Failure } {
+    // Without a key these would act on the container: DELETE would remove it with everything in it.
+    if request.key.is_empty() && !request.query.contains(CONTAINER) {
+        fail Failure { kind: .InvalidKey, text: objstore.Kind.InvalidKey.text() }
+    }
+    let url = target.url.clone()
+    let path = target.path.clone()
+    if !request.key.is_empty() {
+        let name = "/"
+        std.enc.push_percent(mut name, request.key, .Component)
+        url.push(name)
+        path.push(name)
+    }
+    let sent = signed(target, request, url, path) catch { e => fail Failure { status: 400, text: "invalid header: $e" } }
+    let opened = http.Client.open(sent) catch { e => fail unanswered(e) }
+    let (status, headers, body) = opened.into_parts()
+    defer http.Client.close_body_quiet(move body)
+    let good = status >= 200 && status < 300
+    let length: Option<u64> = if headers.get("Content-Length") is .Some(n) { (try std.num.parse_u64(n)).ok() } else { .None }
+    if good && request.range is .Some((offset, count)) {
+        // A server that ignores the range must not turn a small read into a whole download.
+        let span = headers.get("Content-Range") ?? ""
+        if length != .Some(count) || !span.starts_with("bytes $offset-${offset + count - 1}/") {
+            fail Failure { kind: .Range, status, text: objstore.Kind.Range.text() }
+        }
+    }
+    let data: Vec<u8> = Vec.with_capacity(std.num.min(length ?? 0, 64 << 20))
+    loop {
+        let chunk = http.Client.read_body(mut body, 1 << 20) catch {
+            e => {
+                if e is .Request { kind: .Cancelled, .. } { fail unanswered(e) }
+                if !good { break }
+                // ponytail: reads the blob again from its start. Ask for the rest at the same ETag if that gets slow.
+                fail Failure { text: if length is .Some(_) { "unexpected EOF" } else { e.describe() } }
+            }
+        }
+        data.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    if !good { fail refused(http.method_name(request.method), url, status, headers, data) }
+    http.ClientResponse { status, headers, body: data }
+}
+
+/// No answer came back at all.
+fn unanswered(e: http.ClientError) -> Failure {
+    if e is .Request { kind: .Cancelled, .. } { return Failure { kind: .Cancelled, text: objstore.Kind.Cancelled.text() } }
+    Failure { text: e.describe() }
+}
+
+/// The store answered with an error.
+fn refused(method: str, url: str, status: u16, headers: http.ClientHeaders, body: [u8]) -> Failure {
+    let line = "--------------------------------------------------------------------------------"
+    let code = headers.get("x-ms-error-code") ?? ""
+    let label = if code.is_empty() { "ERROR CODE UNAVAILABLE" } else { "ERROR CODE: $code" }
+    let said = if body.len() == 0 { "Response contained no body" } else { std.text.from_utf8_slice(body) ?? "(not text)" }
+    let reason = status_text(status)
+    Failure { status, code, text: "$method $url\n$line\nRESPONSE $status: $status $reason\n$label\n$line\n$said\n$line\n" }
+}
+
+/// Go's name for a status. Blood's has none for 412 and others for the rest here.
+fn status_text(status: u16) -> str {
+    match status {
+        412 => "Precondition Failed",
+        413 => "Request Entity Too Large",
+        414 => "Request URI Too Long",
+        416 => "Requested Range Not Satisfiable",
+        _ => http.reason(status).clone(),
+    }
+}
+
+/// `request` as sent, with its signature.
+fn signed(target: Target, request: Request, url: str, path: str) -> http.ClientRequest
+    needs { std.sys.Clock } fails { http.InvalidHeader } {
+    let headers = request.headers.clone()
+    if request.range is .Some((offset, count)) { headers.push(("x-ms-range", "bytes=$offset-${offset + count - 1}")) }
+    if request.method is .Put { headers.push(("content-type", "application/octet-stream")) }
+    headers.push(("x-ms-date", std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%a, %d %b %Y %H:%M:%S GMT")))
+    headers.push(("x-ms-version", API_VERSION))
+    let query = request.query.clone()
+    if !target.config.sas.is_empty() {
+        if !query.is_empty() { query.push("&") }
+        query.push(target.config.sas)
+    }
+    let question = if query.is_empty() { "" } else { "?" }
+    let sent = http.ClientRequest.new(request.method, "$url$question$query")
+        .with_timeout(http.ClientTimeout {
+            headers_ms: target.config.timeout_ms, total_ms: target.config.timeout_ms, idle_ms: target.config.timeout_ms,
+        })
+        .with_max_response_bytes(std.u64.MAX)
+    if request.method is .Put { sent = sent.with_bytes_body(request.body.clone()) }
+    if target.key.len() > 0 {
+        let proof = authorization(target, http.method_name(request.method), path, request.query, headers, request.body.len())
+        sent = sent.with_header("Authorization", proof)?
+    }
+    for h in headers { sent = sent.with_header(h.0, h.1)? }
+    // Blood's client sends a PUT again by itself when a reused connection turns out to be closed, but never on a new one.
+    if request.conditional { sent = sent.with_header("Connection", "close")? }
+    sent
+}
+
+/// Appends `name=value`, escaped. Call it in the order of the names.
+fn push_query(mut query: str, name: str, value: str) {
+    if !query.is_empty() { query.push("&") }
+    query.push(name)
+    query.push("=")
+    std.enc.push_percent(mut query, value, .Component)
+}
+
+/// Calls `visit` with the parent, name and text of each element of `doc`, at its end.
+fn each_element(doc: [u8], visit: |str, str, str| -> ()) fails { std.Malformed } {
+    let scan = xml.Scanner.new()
+    scan.push(doc)
+    scan.finish()
+    let open: Vec<str> = []
+    let text = ""
+    loop {
+        let step = scan.next() catch { _ => fail std.Malformed { at: scan.offset() } }
+        let token = match step { .Token { token } => token, _ => break }
+        let name = std.text.from_utf8_slice(token.local(scan.buffer()))?
+        match token.kind {
+            .StartTag => {
+                open.push(name)
+                text = ""
+            }
+            .EmptyTag => visit(if open.is_empty() { "" } else { open[open.len() - 1] }, name, ""),
+            .Text => text.push(xml.decode(token.content(scan.buffer()))),
+            .Cdata => text.push(std.text.from_utf8_slice(token.content(scan.buffer()))?),
+            .EndTag => {
+                if open.is_empty() || (open.pop() ?? "") != name { fail std.Malformed { at: scan.offset() } }
+                visit(if open.is_empty() { "" } else { open[open.len() - 1] }, name, text)
+                text = ""
+            }
+            _ => (),
+        }
+    }
+}
+
+/// Writes `key` in one request if `condition` holds, and returns whether it did.
+fn upload(target: Target, key: str, data: [u8], condition: Option<(str, str)>, options: objstore.Options) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    if !options.kms_key.is_empty() {
+        fail Failure { kind: .Unsupported, text: objstore.Kind.Unsupported.text() }.at("upload", key)
+    }
+    let headers: Vec<(str, str)> = [("x-ms-blob-type", "BlockBlob")]
+    if condition is .Some(c) { headers.push(c.clone()) }
+    let conditional = condition.is_some()
+    let absent = condition is .Some(c) && c.0 == "if-none-match"
+    let _ = send(target, Request { method: .Put, key: key.clone(), headers, body: data.to_vec(), conditional }) catch {
+        f => {
+            if absent && f.code == "BlobAlreadyExists" { return false }
+            // A lease also answers 412, but nobody else won.
+            if conditional && (f.code == "ConditionNotMet" || f.code == "BlobNotFound") { return false }
+            if conditional && f.status == 409 {
+                let kind = objstore.Kind.Conflict
+                fail Failure { kind, text: "${kind.text()}: ${f.text}", ..f }.at("upload", key)
+            }
+            fail f.at("upload", key)
+        }
+    }
+    true
+}
+
+/// Reads `key`, unless it still has the ETag `known`.
+fn read(target: Target, key: str, known: str) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let headers: Vec<(str, str)> = if known.is_empty() { [] } else { [("if-none-match", known.clone())] }
+    send(target, Request { method: .Get, key: key.clone(), headers })?
+}
+
+fn delete_one(target: Target, key: str) needs { http.Client, std.sys.Clock, std.sys.Random } fails { objstore.Error } {
+    let _ = send(target, Request { method: .Delete, key: key.clone() }) catch {
+        f => if f.code == "BlobNotFound" { return } else { fail f.at("delete", key).error() }
+    }
+}
+
+/// One answer of the store.
+struct Listing {
+    blobs: Vec<objstore.ObjectMeta> = []
+    prefixes: Vec<str> = []
+    /// Where the next answer starts. Empty after the last.
+    marker: str = ""
+}
+
+fn search(target: Target, prefix: str, delimiter: str, marker: str) -> Listing
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let query = "comp=list"
+    if !delimiter.is_empty() { push_query(mut query, "delimiter", delimiter) }
+    if !marker.is_empty() { push_query(mut query, "marker", marker) }
+    push_query(mut query, "maxresults", "${objstore.MAX_LIST_PAGE}")
+    if !prefix.is_empty() { push_query(mut query, "prefix", prefix) }
+    let answer = send(target, Request { method: .Get, query: "$query&$CONTAINER" })?
+    read_listing(answer.body) catch { _ => fail Failure { status: answer.status, text: "the answer isn't a listing" } }
+}
+
+fn read_listing(body: [u8]) -> Listing fails { std.Malformed } {
+    let out = Listing {}
+    let key = ""
+    let size: u64 = 0
+    let modified = std.time.Timestamp { ns: 0 }
+    let whole = false
+    let bad = false
+    each_element(body) { parent, name, text =>
+        match parent {
+            "Blob" => if name == "Name" { key = text.clone() },
+            "BlobPrefix" => if name == "Name" { out.prefixes.push(text.clone()) },
+            "Properties" => match name {
+                "Content-Length" => size = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => { bad = true; 0 } },
+                "Last-Modified" => if http.parse_date(text) is .Some(t) { modified = t } else { bad = true },
+                _ => (),
+            },
+            "Blobs" => if name == "Blob" {
+                out.blobs.push(objstore.ObjectMeta { key: key.clone(), size, modified })
+                size = 0
+                modified = std.time.Timestamp { ns: 0 }
+            },
+            "EnumerationResults" => if name == "NextMarker" { out.marker = text.clone() },
+            "" => whole = name == "EnumerationResults",
+            _ => (),
+        }
+    }?
+    // Anything else would pass for an empty container.
+    if !whole || bad { fail std.Malformed { at: 0 } }
+    out
+}
+
+/// Up to `limit` blobs under `prefix` after `after`.
+fn blobs(target: Target, prefix: str, after: str, limit: u64) -> objstore.Page<objstore.ObjectMeta>
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let items: Vec<objstore.ObjectMeta> = []
+    let marker = ""
+    loop {
+        let page = search(target, prefix, "", marker)?
+        for o in page.blobs {
+            if o.key <= after { continue }
+            if items.len() == limit { return objstore.Page { next: items[items.len() - 1].key.clone(), items } }
+            items.push(o.clone())
+        }
+        if page.marker.is_empty() { return objstore.Page { items, next: "" } }
+        marker = page.marker.clone()
+    }
+}
+
+/// Up to `limit` prefixes one level under `prefix`, after `after`.
+fn prefixes(target: Target, prefix: str, after: str, limit: u64) -> objstore.Page<str>
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let items: Vec<str> = []
+    let marker = ""
+    loop {
+        let page = search(target, prefix, "/", marker)?
+        for p in page.prefixes {
+            if p <= after { continue }
+            if items.len() == limit { return objstore.Page { next: items[items.len() - 1].clone(), items } }
+            items.push(p.clone())
+        }
+        if page.marker.is_empty() { return objstore.Page { items, next: "" } }
+        marker = page.marker.clone()
+    }
+}
