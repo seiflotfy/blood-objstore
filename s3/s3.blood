@@ -400,9 +400,15 @@ fn refused(operation: str, status: u16, headers: http.ClientHeaders, body: [u8])
     Attempt { failure: Failure { status, code, text }, again }
 }
 
-/// Go's name for a status, where Blood's differs.
+/// Go's name for a status. Blood's has none for 412 and others for the rest here.
 fn status_text(status: u16) -> str {
-    if status == 416 { "Requested Range Not Satisfiable" } else { http.reason(status) }
+    match status {
+        412 => "Precondition Failed",
+        413 => "Request Entity Too Large",
+        414 => "Request URI Too Long",
+        416 => "Requested Range Not Satisfiable",
+        _ => http.reason(status).clone(),
+    }
 }
 
 /// `request` as sent, with its signature.

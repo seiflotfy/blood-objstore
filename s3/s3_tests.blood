@@ -74,7 +74,7 @@ test "only a failed precondition means another writer won" {
         provide { Script([
         answer(200, [], ""), answer(200, [], ""), refusal(412, "PreconditionFailed"), refusal(412, "PreconditionFailed"),
         refusal(409, "ConditionalRequestConflict"), refusal(409, "ConditionalRequestConflict"), refusal(404, "NoSuchKey"),
-        refusal(404, "NoSuchKey"),
+        refusal(404, "NoSuchKey"), answer(412, [], ""), answer(412, [], ""),
     ]) } {
             provide { s3.Bucket(config()) } {
                 assert objstore.put_if_absent("k", [1])? && objstore.put_if_match("k", [1], "e")?
@@ -84,6 +84,8 @@ test "only a failed precondition means another writer won" {
                 // The key is gone, so it can't match. A new key can't be missing.
                 assert !objstore.put_if_match("k", [1], "e")?
                 assert (try objstore.put_if_absent("k", [1])).is_err()
+                // A proxy may drop the body.
+                assert !objstore.put_if_absent("k", [1])? && !objstore.put_if_match("k", [1], "e")?
             }
         }
     }
