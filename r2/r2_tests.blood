@@ -1,0 +1,128 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace r2.tests
+
+service Log { fn calls() -> Vec<str> }
+
+/// Gives `answers` in order and records the calls.
+///
+/// These tests cover what this package asks for and how it reads the answers. `testdata` runs it on a real binding.
+layer Fake(move answers: Vec<r2.Answer>): r2.Binding, Log {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn run(call: r2.Call, data: [u8]) -> r2.Answer {
+        let i = seen.with { mut s => { s.push("${std.json.encode(call)}${std.text.from_utf8_slice(data) ?? "?"}"); s.len() - 1 } }
+        answers[i].clone()
+    }
+    fn calls() -> Vec<str> { seen.with { mut s => s.clone() } }
+}
+
+fn threw(error: str, code: i64) -> r2.Answer { r2.Answer { error: error.clone(), code } }
+
+fn object(key: str) -> r2.Listed { r2.Listed { key: key.clone(), size: 5, uploaded: 1_000 } }
+
+fn kind<T>(r: Result<T, objstore.Error>) -> Option<objstore.Kind> { if r is .Err(e) { .Some(e.kind) } else { .None } }
+
+test "each operation asks for what Go's does" {
+    let answers: Vec<r2.Answer> = [
+        r2.Answer {}, r2.Answer {}, r2.Answer { missing: true }, r2.Answer { etag: "e", data: [120] },
+        r2.Answer { unchanged: true, etag: "e" }, r2.Answer { data: [120, 121] }, r2.Answer {},
+    ]
+    provide { Fake(answers) } {
+        provide { r2.Bucket } {
+            objstore.put("a", std.bytes.of_str("x"))?
+            assert objstore.put_if_absent("a", [])? && !objstore.put_if_match("a", [], "\"e\"")?
+            assert objstore.get_with_etag("a")? == objstore.Object { data: [120], etag: "e" }
+            assert objstore.get_if_changed("a", "\"e\"")?.is_none()
+            assert objstore.get_range("a", 3, 2)? == [120, 121]
+            objstore.delete("a")?
+        }
+        let base = "\"offset\":0,\"length\":0,\"options\""
+        assert Log.calls() == [
+            "{\"method\":\"put\",\"key\":\"a\",\"keys\":[],$base:{}}x",
+            "{\"method\":\"put\",\"key\":\"a\",\"keys\":[],$base:{\"onlyIf\":{\"etagDoesNotMatch\":\"*\"}}}",
+            "{\"method\":\"put\",\"key\":\"a\",\"keys\":[],$base:{\"onlyIf\":{\"etagMatches\":\"e\"}}}",
+            "{\"method\":\"get\",\"key\":\"a\",\"keys\":[],$base:{}}",
+            "{\"method\":\"get\",\"key\":\"a\",\"keys\":[],$base:{\"onlyIf\":{\"etagDoesNotMatch\":\"e\"}}}",
+            "{\"method\":\"get\",\"key\":\"a\",\"keys\":[],\"offset\":3,\"length\":2,\"options\":{}}",
+            "{\"method\":\"delete\",\"key\":\"\",\"keys\":[\"a\"],$base:{}}",
+        ]
+    }
+}
+
+test "an empty ETag is still a condition" {
+    provide { Fake([r2.Answer { missing: true }, r2.Answer { missing: true }]) } {
+        provide { r2.Bucket } {
+            for etag in ["", "\"\""] { assert !objstore.put_if_match("k", [], etag)? }
+        }
+        for call in Log.calls() { assert call.contains("{\"onlyIf\":{\"etagMatches\":\"\"}}") }
+    }
+}
+
+test "errors keep their meaning and their text" {
+    for (code, want) in [
+        (10003i64, objstore.Kind.AccessDenied), (10006, .NotFound), (10007, .NotFound), (10020, .InvalidKey),
+        (10039, .Range), (10001, .Other), (10031, .Other),
+    ] {
+        provide { Fake([threw("Error: no", code), threw("Error: no ($code)", 0)]) } {
+            provide { r2.Bucket } {
+                let prefix = if want == .Other { "" } else { "${want.text()}: " }
+                for said in ["Error: no", "Error: no ($code)"] {
+                    assert (try objstore.get("k")).err() is .Some(e) && e.kind == want && e.message == "store: get k: $prefix$said"
+                }
+            }
+        }
+    }
+}
+
+test "a range that isn't the one asked for is refused" {
+    provide { Fake([r2.Answer {}, r2.Answer { data: [1] }]) } {
+        provide { r2.Bucket } {
+            for offset in [0u64, 0, 9_007_199_254_740_992, 9_007_199_254_740_990] {
+                assert kind(try objstore.get_range("k", offset, 2)) == .Some(.Range)
+            }
+        }
+        // JavaScript can't hold the last two exactly.
+        assert Log.calls().len() == 2
+    }
+}
+
+test "a page follows the cursor past answers with nothing in them" {
+    let answers: Vec<r2.Answer> = [
+        r2.Answer { prefixes: ["p/a/"], truncated: true, cursor: "c1" },
+        r2.Answer { objects: [object("p/loose")], truncated: true, cursor: "c2" },
+        r2.Answer { prefixes: ["p/b/"], truncated: true, cursor: "c3" },
+        r2.Answer { objects: [object("a"), object("b")] },
+    ]
+    provide { Fake(answers) } {
+        provide { r2.Bucket } {
+            let page = objstore.list_prefixes_page("p/", "p/a/5", 1)?
+            assert page.items == ["p/b/"] && page.next == "p/b/"
+            let last = objstore.list_meta_page("", "a", 10)?
+            assert last.next == "" && last.items == [objstore.ObjectMeta { key: "b", size: 5, modified: std.time.Timestamp { ns: 1_000_000_000 } }]
+        }
+        let calls = Log.calls()
+        assert calls[0].contains("{\"prefix\":\"p/\",\"startAfter\":\"p/a/5\",\"delimiter\":\"/\",\"limit\":1}")
+        assert calls[2].contains("\"cursor\":\"c2\"") && !calls[3].contains("cursor")
+    }
+}
+
+test "delete_many reports what it tried and what it didn't" {
+    let keys = [std.text.show(i) for i in 0u64..2001]
+    provide { Fake([r2.Answer {}, threw("Error: lost", 0)]) } {
+        provide { r2.Bucket } {
+            let failed = (try objstore.delete_many(keys)).err()
+            assert failed is .Some(e) && e.failures.len() == 1001
+                && e.failures[0].key == "1000" && !e.failures[999].unattempted && e.failures[1000].unattempted
+                && e.failures[1000].error.message == "store: delete-many 2000: Error: lost"
+        }
+    }
+}
+
+test "what a binding can't do is refused without a call" {
+    provide { Fake([]) } {
+        provide { r2.Bucket } {
+            assert kind(try objstore.drop_bucket()) == .Some(.Unsupported)
+            assert kind(try objstore.put("k", [], objstore.Options { kms_key: "mine" })) == .Some(.Unsupported)
+        }
+        assert Log.calls().is_empty()
+    }
+}

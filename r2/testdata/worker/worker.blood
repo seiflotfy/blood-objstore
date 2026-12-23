@@ -1,0 +1,145 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+
+/// Go's tests of its R2 store. `worker.mjs` runs each export with a real local binding, or one that misbehaves.
+/// A failed check traps, which rejects the call.
+namespace worker
+
+fn kind<T>(r: Result<T, objstore.Error>) -> Option<objstore.Kind> { if r is .Err(e) { .Some(e.kind) } else { .None } }
+
+/// The binding commits conditional writes and then throws.
+fn write_outcome_unknown() needs { objstore.Backend } fails { objstore.Error } {
+    objstore.put("lost-reply/match", std.bytes.of_str("before"))?
+    let etag = objstore.get_with_etag("lost-reply/match")?.etag
+    let absent = try objstore.put_if_absent("lost-reply/absent", std.bytes.of_str("committed"))
+    let matched = try objstore.put_if_match("lost-reply/match", std.bytes.of_str("committed"), etag)
+    // Neither a win nor a conflict to retry.
+    assert kind(absent) == .Some(.Other) && kind(matched) == .Some(.Other)
+    for name in ["absent", "match"] { assert objstore.get("lost-reply/$name")? == std.bytes.of_str("committed") }
+}
+
+/// The binding throws before it returns a promise.
+fn binding_exception() needs { objstore.Backend } {
+    assert (try objstore.get("exception")).err() is .Some(e) && e.message == "store: get exception: Error: binding exception"
+}
+
+/// The binding rejects with the code that the key or prefix names, as a property or at the end of the message.
+fn binding_rejection() needs { objstore.Backend } {
+    for (code, want) in [
+        (10006u64, objstore.Kind.NotFound), (10007, .NotFound), (10003, .AccessDenied), (10020, .InvalidKey), (10039, .Range),
+        (10001, .Other), (10031, .Other),
+    ] {
+        for shape in ["code", "suffix"] {
+            let key = "$code/$shape"
+            let failures = [
+                (try objstore.get(key)).err(), (try objstore.list_page(key, "", 1)).err(),
+                (try objstore.put_if_match(key, [], "etag")).err(), (try objstore.delete(key)).err(),
+            ]
+            for f in failures { assert f is .Some(e) && e.kind == want && e.message.contains("R2 rejection") }
+        }
+    }
+}
+
+fn exact_range() needs { objstore.Backend } fails { objstore.Error } {
+    objstore.put("exact-range", std.bytes.of_str("0123456789"))?
+    assert objstore.get_range("exact-range", 2, 3)? == std.bytes.of_str("234")
+    for (offset, length) in [(10u64, 10u64), (11, 10), (9, 10), (1 << 53, 1)] {
+        assert kind(try objstore.get_range("exact-range", offset, length)) == .Some(.Range)
+    }
+}
+
+fn list_prefixes_after() needs { objstore.Backend } fails { objstore.Error } {
+    for key in ["after/a/1", "after/a/9", "after/b/1", "after/loose", "after/z/1"] { objstore.put(key, [])? }
+    for start in ["after/a/", "after/a/5", "after/az"] {
+        let got: Vec<str> = []
+        let after = start.clone()
+        for i in 0u64..6 {
+            assert i < 5
+            let page = objstore.list_prefixes_page("after/", after, 1)?
+            for p in page.items { got.push(p.clone()) }
+            if page.next.is_empty() { break }
+            assert page.next > after
+            after = page.next.clone()
+        }
+        assert got == ["after/b/", "after/z/"]
+    }
+}
+
+fn batch() -> Vec<str> {
+    let keys: Vec<str> = []
+    for i in 0u64..1001 { keys.push("batch/${10_000 + i}") }
+    keys
+}
+
+fn delete_many_batches() needs { objstore.Backend } fails { objstore.Error, objstore.DeleteError } {
+    let keys = batch()
+    for i in [0u64, 999, 1000] { objstore.put(keys[i], [])? }
+    objstore.delete_many(keys)?
+    assert objstore.list("batch/")?.is_empty()
+}
+
+/// The binding commits a delete and then throws.
+fn delete_many_lost_reply() needs { objstore.Backend } fails { objstore.Error } {
+    let keys = batch()
+    for i in [0u64, 999, 1000] { objstore.put(keys[i], [])? }
+    let failed = (try objstore.delete_many(keys)).err()
+    assert failed is .Some(e) && e.failures.len() == keys.len()
+    if failed is .Some(e) {
+        for i in 0..keys.len() { assert e.failures[i].key == keys[i] && e.failures[i].unattempted == (i == 1000) }
+    }
+    assert objstore.list("batch/")? == [keys[1000].clone()]
+}
+
+fn unsupported_operations() needs { objstore.Backend } fails { objstore.Error } {
+    objstore.put("keep-on-drop", std.bytes.of_str("keep"))?
+    assert kind(try objstore.drop_bucket()) == .Some(.Unsupported)
+    assert objstore.get("keep-on-drop")? == std.bytes.of_str("keep")
+    assert kind(try objstore.put("kms-refused", [], objstore.Options { kms_key: "unsupported-key" })) == .Some(.Unsupported)
+    assert kind(try objstore.get("kms-refused")) == .Some(.NotFound)
+}
+
+/// Not in Go: names and sizes that JSON or the copies in and out could spoil.
+fn round_trips() needs { objstore.Backend } fails { objstore.Error } {
+    let big: Vec<u8> = Vec.filled(5_000_000, 7)
+    big[4_999_999] = 9
+    for key in ["trip/a b+%ü~*\"\\", "trip/東京/🙂", "trip/\n\t"] {
+        objstore.put(key, big)?
+        assert objstore.get(key)? == big && objstore.get_range(key, 4_999_998, 2)? == [7, 9]
+        for etag in ["", "\"\""] { assert !objstore.put_if_match(key, [], etag)? }
+        assert objstore.get(key)?.len() == big.len()
+        objstore.delete(key)?
+    }
+}
+
+fn run(name: str) needs { objstore.Backend } fails { objstore.Error, objstore.DeleteError } {
+    match name {
+        "conformance" => objstore.conformance.all()?,
+        "write outcome unknown" => write_outcome_unknown()?,
+        "binding exception" => binding_exception(),
+        "binding rejection" => binding_rejection(),
+        "exact range" => exact_range()?,
+        "list prefixes after" => list_prefixes_after()?,
+        "delete many batches" => delete_many_batches()?,
+        "delete many lost reply" => delete_many_lost_reply()?,
+        "unsupported operations" => unsupported_operations()?,
+        "round trips" => round_trips()?,
+        _ => fail objstore.Error { kind: .Other, message: "no such test" },
+    }
+}
+
+/// Runs the test called `name` and fills `out` with what went wrong. Returns how much of `out` that takes.
+@export("test_run")
+pub fn test_run(name: [u8], mut out: [u8]) -> u32 {
+    provide { r2.Imports } {
+        provide { r2.Binding.Worker } {
+            provide { r2.Bucket } {
+                let wrong = try { run(std.text.from_utf8_slice(name) ?? "")?; "" } catch {
+                    objstore.Error { message, .. } => message
+                    objstore.DeleteError { failures } => "${failures.len()} keys not deleted"
+                }
+                let size = std.num.min(wrong.len(), out.len())
+                for i in 0..size { out[i] = wrong.byte(i) }
+                size.to_u32()
+            }
+        }
+    }
+}

@@ -1,0 +1,238 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+
+/// A Cloudflare Worker's R2 bucket binding for `objstore`, without credentials or HTTP.
+///
+/// It works only in WebAssembly, started by `r2.mjs`. Native programs reach R2 with the `s3` package.
+///
+/// No request is sent again. A write that failed may still have landed. A call to R2 can't be cancelled once it is out.
+namespace r2
+
+/// The largest whole number that JavaScript holds exactly.
+const MAX_EXACT: u64 = 9_007_199_254_740_991
+
+/// The JavaScript side, in `r2.mjs`.
+pub shareable extern service Imports {
+    /// Runs `request`, a `Call` in JSON, and returns the length of its `Answer`.
+    fn call(request: [u8], data: [u8]) -> u32 = "objstore_r2_call"
+    /// Fills `out` with the answer. A second call gives the object's data.
+    fn take(mut out: [u8]) = "objstore_r2_take"
+}
+
+/// A bucket binding. Tests use one of their own.
+shareable service Binding { fn run(call: Call, data: [u8]) -> Answer }
+
+/// The binding that `r2.mjs` was given.
+pub layer Binding.Worker: Binding needs { Imports } {
+    fn run(call: Call, data: [u8]) -> Answer {
+        let head: Vec<u8> = Vec.filled(Imports.call(std.bytes.of_str(std.json.encode(call)), data).to_u64(), 0)
+        Imports.take(mut head)
+        let answer = try { std.json.decode<Answer>(std.text.from_utf8(head)?)? } catch {
+            std.json.Bad { .. } | std.Malformed { .. } => return Answer { error: "r2.mjs gave no valid answer. Is it from this version?" }
+        }
+        if answer.size > 0 {
+            answer.data = Vec.filled(answer.size, 0)
+            Imports.take(mut answer.data)
+        }
+        answer
+    }
+}
+
+/// The bucket that `r2.mjs` was given, as an `objstore.Backend`.
+pub layer Bucket: objstore.Backend needs { Binding } {
+    fn put(key: str, data: [u8], options: objstore.Options) fails { objstore.Error } {
+        let _ = write("put", key, data, .None, options)?
+    }
+    fn put_if_absent(key: str, data: [u8], options: objstore.Options) -> bool fails { objstore.Error } {
+        write("put-if-absent", key, data, .Some(Condition { etag_does_not_match: .Some("*") }), options)?
+    }
+    fn put_if_match(key: str, data: [u8], etag: str, options: objstore.Options) -> bool fails { objstore.Error } {
+        write("put-if-match", key, data, .Some(Condition { etag_matches: .Some(etag.replace("\"", "")) }), options)?
+    }
+    fn get(key: str, options: objstore.Options) -> Vec<u8> fails { objstore.Error } { read("get", key, "", 0, 0)?.data }
+    fn get_range(key: str, offset: u64, length: u64, options: objstore.Options) -> Vec<u8> fails { objstore.Error } {
+        if length > MAX_EXACT || offset > MAX_EXACT - length { fail objstore.Error.new("get-range", key, .Range) }
+        let answer = read("get-range", key, "", offset, length)?
+        if answer.data.len() != length { fail objstore.Error.new("get-range", key, .Range) }
+        answer.data
+    }
+    fn get_with_etag(key: str, options: objstore.Options) -> objstore.Object fails { objstore.Error } {
+        let answer = read("get-with-etag", key, "", 0, 0)?
+        objstore.Object { data: answer.data, etag: answer.etag }
+    }
+    fn get_if_changed(key: str, etag: str, options: objstore.Options) -> Option<objstore.Object> fails { objstore.Error } {
+        let answer = read("get-if-changed", key, etag, 0, 0)?
+        if answer.unchanged { .None } else { .Some(objstore.Object { data: answer.data, etag: answer.etag }) }
+    }
+    fn list_page(prefix: str, after: str, limit: u64, options: objstore.Options) -> objstore.Page<str> fails { objstore.Error } {
+        let page = list("list-page", prefix, after, limit, "")?
+        objstore.Page { items: [o.key.clone() for o in page.items], next: page.next.clone() }
+    }
+    fn list_meta_page(prefix: str, after: str, limit: u64, options: objstore.Options) -> objstore.Page<objstore.ObjectMeta>
+        fails { objstore.Error } {
+        list("list-meta-page", prefix, after, limit, "")?
+    }
+    fn list_prefixes_page(prefix: str, after: str, limit: u64, options: objstore.Options) -> objstore.Page<str>
+        fails { objstore.Error } {
+        let page = list("list-prefixes-page", prefix, after, limit, "/")?
+        objstore.Page { items: [o.key.clone() for o in page.items], next: page.next.clone() }
+    }
+    fn delete(key: str, options: objstore.Options) fails { objstore.Error } {
+        let _ = send("delete", key, Call { method: "delete", keys: [key.clone()] }, [])?
+    }
+    fn delete_many(keys: [str], options: objstore.Options) fails { objstore.DeleteError } {
+        loop (start: u64 = 0) {
+            if start >= keys.len() { break }
+            // R2 takes at most 1000 at once.
+            let end = std.num.min(start + 1000, keys.len())
+            let sent = try send("delete-many", "", Call { method: "delete", keys: [k.clone() for k in keys[start..end]] }, [])
+            if sent is .Err(e) {
+                let refused = e.kind == .Cancelled
+                let failures: Vec<objstore.DeleteFailure> = []
+                for i in start..keys.len() {
+                    let error = objstore.Error { message: e.message.replace("store: delete-many : ", "store: delete-many ${keys[i]}: "), ..e.clone() }
+                    failures.push(objstore.DeleteFailure { key: keys[i].clone(), error, unattempted: refused || i >= end })
+                }
+                fail objstore.DeleteError { failures }
+            }
+            continue(end)
+        }
+    }
+    /// Checks that the bucket answers. A binding can't create one.
+    fn ensure_bucket() fails { objstore.Error } {
+        let _ = send("ensure-bucket", "", Call { method: "list", options: CallOptions { limit: .Some(1) } }, [])?
+    }
+    /// Always refused, and deletes nothing. A binding can't delete its bucket.
+    fn drop_bucket() fails { objstore.Error } { fail objstore.Error.new("drop-bucket", "", .Unsupported) }
+}
+
+/// One call of the binding.
+@derive(std.Json)
+struct Call {
+    method: str
+    key: str = ""
+    keys: Vec<str> = []
+    /// The bytes to read. A zero length reads everything.
+    offset: u64 = 0
+    length: u64 = 0
+    options: CallOptions = CallOptions {}
+}
+
+/// R2's own options, with its names.
+@derive(std.Json)
+struct CallOptions {
+    @std.Json(omit_empty, rename: "onlyIf")
+    only_if: Option<Condition> = .None
+    @std.Json(omit_empty)
+    prefix: str = ""
+    @std.Json(omit_empty, rename: "startAfter")
+    start_after: str = ""
+    @std.Json(omit_empty)
+    delimiter: str = ""
+    @std.Json(omit_empty)
+    cursor: str = ""
+    @std.Json(omit_empty)
+    limit: Option<u64> = .None
+}
+
+/// Options, because leaving out an empty ETag would leave no condition at all.
+@derive(std.Json)
+struct Condition {
+    @std.Json(omit_empty, rename: "etagMatches")
+    etag_matches: Option<str> = .None
+    @std.Json(omit_empty, rename: "etagDoesNotMatch")
+    etag_does_not_match: Option<str> = .None
+}
+
+@derive(std.Json)
+struct Answer {
+    /// What the binding threw. Empty if the call worked.
+    error: str = ""
+    code: i64 = 0
+    /// There is no such object, or a write's condition didn't hold.
+    missing: bool = false
+    unchanged: bool = false
+    etag: str = ""
+    objects: Vec<Listed> = []
+    prefixes: Vec<str> = []
+    truncated: bool = false
+    cursor: str = ""
+    /// How many bytes of data follow.
+    size: u64 = 0
+    /// Those bytes, which aren't part of the JSON.
+    @std.Json(omit_empty)
+    data: Vec<u8> = []
+}
+
+@derive(std.Json)
+struct Listed {
+    key: str
+    size: u64
+    /// Milliseconds since 1970.
+    uploaded: i64
+}
+
+fn send(op: str, key: str, call: Call, data: [u8]) -> Answer needs { Binding } fails { objstore.Error } {
+    if std.tasks.scope_cancelled() { fail objstore.Error.new(op, key, .Cancelled) }
+    let answer = Binding.run(call, data)
+    if !answer.error.is_empty() { fail thrown(op, key, answer.error, answer.code) }
+    answer
+}
+
+/// What the binding's own error means.
+fn thrown(op: str, key: str, said: str, code: i64) -> objstore.Error {
+    // Older runtimes give the code only at the end of the message.
+    let parts = said.split("(")
+    let last = parts[parts.len() - 1]
+    let meant = if code == 0 && last.ends_with(")") { std.num.parse_i64(last[..last.len() - 1]) ?? 0 } else { code }
+    let kind: objstore.Kind = match meant {
+        10003 => .AccessDenied,
+        10006 | 10007 => .NotFound,
+        10020 => .InvalidKey,
+        10039 => .Range,
+        _ => return objstore.Error.because(op, key, .Other, said),
+    }
+    objstore.Error.because(op, key, kind, "${kind.text()}: $said")
+}
+
+/// Writes `key` if `condition` holds, and returns whether it did.
+fn write(op: str, key: str, data: [u8], condition: Option<Condition>, options: objstore.Options) -> bool
+    needs { Binding } fails { objstore.Error } {
+    if !options.kms_key.is_empty() { fail objstore.Error.new(op, key, .Unsupported) }
+    let call = Call { method: "put", key: key.clone(), options: CallOptions { only_if: condition.clone() } }
+    !send(op, key, call, data)?.missing
+}
+
+/// Reads `key`, unless it still has the ETag `known`.
+fn read(op: str, key: str, known: str, offset: u64, length: u64) -> Answer needs { Binding } fails { objstore.Error } {
+    let options = CallOptions {}
+    if !known.is_empty() { options.only_if = .Some(Condition { etag_does_not_match: .Some(known.replace("\"", "")) }) }
+    let answer = send(op, key, Call { method: "get", key: key.clone(), offset, length, options }, [])?
+    if answer.missing { fail objstore.Error.new(op, key, .NotFound) }
+    answer
+}
+
+/// A page of objects, or of prefixes if there is a `delimiter`.
+fn list(op: str, prefix: str, after: str, limit: u64, delimiter: str) -> objstore.Page<objstore.ObjectMeta>
+    needs { Binding } fails { objstore.Error } {
+    let options = CallOptions { prefix: prefix.clone(), start_after: after.clone(), limit: .Some(limit), delimiter: delimiter.clone() }
+    loop {
+        let page = send(op, prefix, Call { method: "list", options: options.clone() }, [])?
+        let items: Vec<objstore.ObjectMeta> = []
+        // Some runtimes apply `startAfter` before they group keys, so a prefix up to `after` can come again.
+        if delimiter.is_empty() {
+            for o in page.objects {
+                if o.key > after {
+                    items.push(objstore.ObjectMeta { key: o.key.clone(), size: o.size, modified: std.time.Timestamp { ns: o.uploaded * 1_000_000 } })
+                }
+            }
+        } else {
+            for p in page.prefixes {
+                if p > after { items.push(objstore.ObjectMeta { key: p.clone(), size: 0, modified: std.time.Timestamp { ns: 0 } }) }
+            }
+        }
+        if !page.truncated { return objstore.Page { items, next: "" } }
+        if items.len() > 0 { return objstore.Page { next: items[items.len() - 1].key.clone(), items } }
+        // Only objects outside any prefix, or prefixes left out above. More can follow.
+        options.cursor = page.cursor.clone()
+    }
+}
