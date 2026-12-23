@@ -339,10 +339,17 @@ fn bucket_path(config: Config) -> str {
 }
 
 /// The slashes of a key are escaped too.
-fn object_path(config: Config, key: str) -> str {
+fn object_path(config: Config, key: str) -> str fails { Failure } {
+    check_key(key)?
     let path = "${bucket_path(config)}/o/"
     std.enc.push_percent(mut path, key, .Component)
     path
+}
+
+/// Refuses the names Cloud Storage has no object for, as Go's SDK does. In a URL they would mean the bucket's own paths.
+fn check_key(key: str) fails { Failure } {
+    if key.is_empty() { fail Failure { kind: .InvalidKey, text: "storage: object name is empty" } }
+    if key == "." || key == ".." { fail Failure { kind: .InvalidKey, text: "storage: object name \"$key\" is not valid" } }
 }
 
 /// Appends `name=value`, escaped.
@@ -360,6 +367,7 @@ fn is_generation(etag: str) -> bool { (std.num.parse_i64(etag) ?? 0) > 0 }
 /// ponytail: Go sends 16 MB and more in pieces and can carry on after a failure. Here the caller starts again.
 fn upload(config: Config, key: str, data: [u8], generation: str, options: objstore.Options)
     needs { Auth, http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    check_key(key)?
     let query = ""
     if !generation.is_empty() { push_query(mut query, "ifGenerationMatch", generation) }
     if !options.kms_key.is_empty() { push_query(mut query, "kmsKeyName", options.kms_key) }
@@ -387,7 +395,7 @@ fn read(config: Config, key: str, known: str, range: Option<(u64, u64)>) -> http
     needs { Auth, http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
     let query = MEDIA
     if !known.is_empty() { push_query(mut query, "ifGenerationNotMatch", known) }
-    send(config, Request { method: .Get, path: object_path(config, key), query, range })?
+    send(config, Request { method: .Get, path: object_path(config, key)?, query, range })?
 }
 
 /// After a 404, which looks the same for a missing object and a missing bucket: the failure if it is the bucket.
@@ -398,7 +406,8 @@ fn bucket_gone(config: Config) -> Option<Failure> needs { Auth, http.Client, std
 }
 
 fn delete_one(config: Config, key: str) needs { Auth, http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
-    let _ = send(config, Request { method: .Delete, path: object_path(config, key) }) catch {
+    let path = object_path(config, key)?
+    let _ = send(config, Request { method: .Delete, path }) catch {
         f => {
             if f.status != 404 { fail f }
             if bucket_gone(config) is .Some(gone) { fail gone.because(Failure { text: "$NO_OBJECT${f.text}" }) }

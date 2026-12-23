@@ -120,6 +120,22 @@ test "an ETag that was never a generation matches nothing" {
     }
 }
 
+test "a key that can't name an object is never sent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([answer(200, [], "{}")]) } {
+            provide { gcs.Bucket(config()) } {
+                for key in ["", ".", ".."] {
+                    assert kind(try objstore.put(key, [1])) == .Some(.InvalidKey) && kind(try objstore.get(key)) == .Some(.InvalidKey)
+                    assert kind(try objstore.delete(key)) == .Some(.InvalidKey)
+                }
+                assert (try objstore.delete_many(["", "."])).err() is .Some(e) && e.failures.len() == 2
+                assert (try objstore.get("")).err() is .Some(e) && e.message == "store: get : storage: object name is empty"
+                assert http.ClientStubCtrl.request_count() == 0
+            }
+        }
+    }
+}
+
 test "get_if_changed is one conditional request" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
         provide { Script([answer(304, [], ""), object("same"), object("new"), refusal(404), answer(304, [], "")]) } {
