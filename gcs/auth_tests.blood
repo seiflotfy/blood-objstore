@@ -1,0 +1,60 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace gcs.auth_tests
+
+fn grant(expires_in: i64) -> http.ClientStubConfig {
+    let body = std.bytes.of_str("{\"access_token\":\"tok\",\"expires_in\":$expires_in,\"token_type\":\"Bearer\"}")
+    http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body }), ..http.ClientStubConfig.empty() }
+}
+
+test "the machine's account is asked once until its token is about to expire" {
+    for (expires_in, requests) in [(3599i64, 1u64), (200, 2)] {
+        provide { std.sys.Clock.Fixed, std.sys.MemFs, http.Client.Stub(grant(expires_in)) } {
+            provide { gcs.Auth.Default("") } {
+                assert gcs.Auth.token()? == "tok" && gcs.Auth.token()? == "tok"
+                let asked = http.ClientStubCtrl.requests()
+                assert asked.len() == requests && asked[0].headers.get("Metadata-Flavor") == .Some("Google")
+                assert asked[0].url == "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+            }
+        }
+    }
+}
+
+test "a user's credentials are exchanged for a token" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, http.Client.Stub(grant(3599)) } {
+        std.sys.write_text("/adc.json", "{\"type\":\"authorized_user\",\"client_id\":\"id\",\"client_secret\":\"s&t\",\"refresh_token\":\"1//r\",\"quota_project_id\":\"q\"}")?
+        provide { gcs.Auth.Default("/adc.json") } {
+            assert gcs.Auth.token()? == "tok"
+            let asked = http.ClientStubCtrl.requests()
+            assert asked.len() == 1 && asked[0].url == "https://oauth2.googleapis.com/token"
+            assert asked[0].body is .Text { data } && data == "grant_type=refresh_token&client_id=id&client_secret=s%26t&refresh_token=1%2F%2Fr"
+        }
+    }
+}
+
+test "credentials that can't work are named" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, http.Client.Stub(grant(3599)) } {
+        std.sys.write_text("/key.json", "{\"type\":\"service_account\",\"private_key\":\"-----BEGIN\"}")?
+        std.sys.write_text("/bad.json", "nope")?
+        for (path, want) in [
+            ("/key.json", "gcs: no access token: /key.json holds \"service_account\" credentials, which aren't supported"),
+            ("/bad.json", "gcs: no access token: /bad.json isn't a credentials file"),
+            ("/none.json", "gcs: no access token: can't read /none.json"),
+        ] {
+            provide { gcs.Auth.Default(path.clone()) } {
+                assert (try gcs.Auth.token()) is .Err(e) && e.message == want && http.ClientStubCtrl.request_count() == 0
+            }
+        }
+    }
+}
+
+test "every request carries the token" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(grant(1)), gcs.Auth.Token("tok") } {
+        provide { gcs.Bucket(gcs.Config { bucket: "b" }) } {
+            objstore.put("k", [1])?
+            let _ = objstore.get("k")?
+            objstore.delete("k")?
+            for r in http.ClientStubCtrl.requests() { assert r.headers.get("Authorization") == .Some("Bearer tok") }
+            assert http.ClientStubCtrl.requests()[1].url == "https://storage.googleapis.com/storage/v1/b/b/o/k?alt=media"
+        }
+    }
+}

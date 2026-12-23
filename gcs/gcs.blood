@@ -1,0 +1,508 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+
+/// Google Cloud Storage for `objstore`, over its JSON API.
+///
+/// An ETag here is the object's generation, not the ETag of the HTTP answer, because generations are what Cloud Storage
+/// compares. It allows about one write a second to the same object and answers 429 to more.
+namespace gcs
+
+/// How many objects `delete_many` deletes at once.
+const DELETE_PARALLELISM: u64 = 16
+
+pub struct Config {
+    pub bucket: str
+    /// Only `ensure_bucket` needs it, to create a missing bucket.
+    pub project_id: str = ""
+    /// Scheme and host, such as `http://127.0.0.1:4443` for an emulator.
+    pub endpoint: str = "https://storage.googleapis.com"
+    /// The limit for each attempt at a request.
+    pub timeout_ms: u64 = 60_000
+    /// How often to send a request in all.
+    pub attempts: u64 = 5
+    pub max_backoff: std.time.Duration = std.time.seconds(30)
+}
+
+/// The bucket that `given` names, as an `objstore.Backend`. Fails if it names none.
+///
+/// Requests go through the `http.Client` you provide, which decides whether plain `http://` and private addresses are
+/// allowed and how many connections stay open.
+pub layer Bucket(move given: Config): objstore.Backend
+    needs { Auth, http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { objstore.Error } {
+    let config: Config = Config.checked(given)?
+    fn put(key: str, data: [u8], options: objstore.Options) fails { objstore.Error } {
+        upload(config, key, data, "", options) catch { f => fail f.missing("").error("put", key) }
+    }
+    fn put_if_absent(key: str, data: [u8], options: objstore.Options) -> bool fails { objstore.Error } {
+        upload(config, key, data, "0", options) catch {
+            f => if f.status == 412 { return false } else { fail f.missing("").error("put-if-absent", key) }
+        }
+        true
+    }
+    fn put_if_match(key: str, data: [u8], etag: str, options: objstore.Options) -> bool fails { objstore.Error } {
+        if !is_generation(etag) { return false }
+        upload(config, key, data, etag, options) catch {
+            f => {
+                if f.status == 404 && bucket_gone(config) is .Some(gone) { fail gone.because(f).error("put-if-match", key) }
+                if f.status == 412 || f.status == 404 { return false }
+                fail f.error("put-if-match", key)
+            }
+        }
+        true
+    }
+    fn get(key: str, options: objstore.Options) -> Vec<u8> fails { objstore.Error } {
+        let answer = read(config, key, "", .None) catch { f => fail f.missing(NO_OBJECT).error("get", key) }
+        answer.body
+    }
+    fn get_range(key: str, offset: u64, length: u64, options: objstore.Options) -> Vec<u8> fails { objstore.Error } {
+        let answer = read(config, key, "", .Some((offset, length))) catch {
+            f => fail (if f.status == 416 { f.prefixed(.Range, "") } else { f.missing(NO_OBJECT) }).error("get-range", key)
+        }
+        answer.body
+    }
+    fn get_with_etag(key: str, options: objstore.Options) -> objstore.Object fails { objstore.Error } {
+        let answer = read(config, key, "", .None) catch { f => fail f.missing(NO_OBJECT).error("get-with-etag", key) }
+        objstore.Object { etag: answer.header("X-Goog-Generation") ?? "", data: answer.body }
+    }
+    fn get_if_changed(key: str, etag: str, options: objstore.Options) -> Option<objstore.Object> fails { objstore.Error } {
+        // Anything else was never a generation, so it matches nothing.
+        let known = if is_generation(etag) { etag.clone() } else { "" }
+        let answer = read(config, key, known, .None) catch {
+            f => if f.status == 304 && !known.is_empty() { return .None } else {
+                fail f.missing(NO_OBJECT).error("get-if-changed", key)
+            }
+        }
+        let current = answer.header("X-Goog-Generation") ?? ""
+        // An emulator may ignore the condition and send the object again.
+        if !known.is_empty() && current == known { return .None }
+        .Some(objstore.Object { etag: current, data: answer.body })
+    }
+    fn list_page(prefix: str, after: str, limit: u64, options: objstore.Options) -> objstore.Page<str> fails { objstore.Error } {
+        let page = objects(config, prefix, after, limit) catch { f => fail f.missing(NO_BUCKET).error("list-page", prefix) }
+        objstore.Page { items: [o.key.clone() for o in page.items], next: page.next.clone() }
+    }
+    fn list_meta_page(prefix: str, after: str, limit: u64, options: objstore.Options) -> objstore.Page<objstore.ObjectMeta>
+        fails { objstore.Error } {
+        objects(config, prefix, after, limit) catch { f => fail f.missing(NO_BUCKET).error("list-meta-page", prefix) }
+    }
+    fn list_prefixes_page(prefix: str, after: str, limit: u64, options: objstore.Options) -> objstore.Page<str>
+        fails { objstore.Error } {
+        prefixes(config, prefix, after, limit) catch { f => fail f.missing(NO_BUCKET).error("list-prefixes-page", prefix) }
+    }
+    // One listing by the server's own token takes half the requests that pages by key would.
+    fn list(prefix: str, options: objstore.Options) -> Vec<str> fails { objstore.Error } {
+        let all = objects(config, prefix, "", std.u64.MAX) catch { f => fail f.missing(NO_BUCKET).error("list", prefix) }
+        [o.key.clone() for o in all.items]
+    }
+    fn list_meta(prefix: str, options: objstore.Options) -> Vec<objstore.ObjectMeta> fails { objstore.Error } {
+        let all = objects(config, prefix, "", std.u64.MAX) catch { f => fail f.missing(NO_BUCKET).error("list-meta", prefix) }
+        all.items
+    }
+    fn list_prefixes(prefix: str, options: objstore.Options) -> Vec<str> fails { objstore.Error } {
+        let all = prefixes(config, prefix, "", std.u64.MAX) catch { f => fail f.missing(NO_BUCKET).error("list-prefixes", prefix) }
+        all.items
+    }
+    fn delete(key: str, options: objstore.Options) fails { objstore.Error } {
+        delete_one(config, key) catch { f => fail f.error("delete", key) }
+    }
+    fn delete_many(keys: [str], options: objstore.Options) fails { objstore.DeleteError } {
+        delete_all(config, keys)?
+    }
+    fn ensure_bucket() fails { objstore.Error } {
+        let head = try send(config, Request { method: .Get, path: bucket_path(config) })
+        let .Err(missing) = head else { return }
+        if missing.status != 404 { fail missing.error("head-bucket", config.bucket) }
+        if config.project_id.is_empty() {
+            let why = missing.missing("Config.project_id is empty: $NO_BUCKET")
+            fail why.error("create-bucket", config.bucket)
+        }
+        let query = ""
+        push_query(mut query, "project", config.project_id)
+        let body = std.bytes.of_str("{\"name\":${std.json.encode(config.bucket)}}")
+        let create = Request { method: .Post, path: "/storage/v1/b", query, content_type: "application/json", body }
+        let _ = send(config, create) catch {
+            f => if f.status == 409 { return } else { fail f.missing("").error("create-bucket", config.bucket) }
+        }
+    }
+    fn drop_bucket() fails { objstore.Error } {
+        loop {
+            let page = objects(config, "", "", objstore.MAX_LIST_PAGE) catch {
+                f => {
+                    if f.status == 404 { return }
+                    fail Failure { status: f.status, text: f.error("list-page", "").message }.error("drop-bucket", config.bucket)
+                }
+            }
+            if page.items.is_empty() { break }
+            let keys = [o.key.clone() for o in page.items]
+            delete_all(config, keys) catch {
+                e => {
+                    let kind = e.failures[0].error.kind
+                    let same = if kind == .AccessDenied || kind == .NotFound { "${kind.text()}: " } else { "" }
+                    fail objstore.Error.because("drop-bucket", config.bucket, kind, "$same$e")
+                }
+            }
+        }
+        let _ = send(config, Request { method: .Delete, path: bucket_path(config) }) catch {
+            f => if f.status == 404 { return } else { fail f.error("drop-bucket", config.bucket) }
+        }
+    }
+    fn supports_kms() -> bool { true }
+}
+
+fn Config.checked(config: Config) -> Config fails { objstore.Error } {
+    if config.bucket.is_empty() { fail objstore.Error { kind: .Other, message: "gcs: empty bucket name" } }
+    let _ = http.parse_url(config.endpoint) catch {
+        _ => fail objstore.Error { kind: .Other, message: "gcs: invalid endpoint \"${config.endpoint}\"" }
+    }
+    config.clone()
+}
+
+/// Asks for an object's data and not its description.
+const MEDIA: str = "alt=media"
+
+const NO_OBJECT: str = "storage: object doesn't exist: "
+const NO_BUCKET: str = "storage: bucket doesn't exist: "
+
+/// Why a request failed. `text` reads as Go's client would put it.
+struct Failure {
+    kind: objstore.Kind = .Other
+    /// 0 if no answer came.
+    status: u16 = 0
+    text: str
+}
+
+fn Failure.prefixed(f: Failure, kind: objstore.Kind, what: str) -> Failure {
+    Failure { kind, status: f.status, text: "${kind.text()}: $what${f.text}" }
+}
+
+/// Marks a 404 as not found, with `what` before it.
+fn Failure.missing(f: Failure, what: str) -> Failure { if f.status == 404 { f.prefixed(.NotFound, what) } else { f.clone() } }
+
+/// `f` with what caused it.
+fn Failure.because(f: Failure, cause: Failure) -> Failure { Failure { text: "${f.text}: ${cause.text}", ..f.clone() } }
+
+fn Failure.error(f: Failure, op: str, key: str) -> objstore.Error {
+    // 403 also stands for a KMS key that is disabled or not granted.
+    if f.status == 403 { return objstore.Error.because(op, key, .AccessDenied, "${objstore.Kind.AccessDenied.text()}: ${f.text}") }
+    objstore.Error.because(op, key, f.kind, f.text)
+}
+
+/// One request. `path` and `query` are escaped.
+struct Request {
+    method: http.Method
+    path: str
+    query: str = ""
+    content_type: str = ""
+    body: Vec<u8> = []
+    /// The bytes a GET asks for: offset and length.
+    range: Option<(u64, u64)> = .None
+}
+
+/// Whether to send `method` again after `status`, where 0 stands for no answer.
+///
+/// A write that failed may have landed. Sent again, a conditional one would then find itself and report a won race as
+/// lost, which Go's version does. A 429 is safe, since it means that nothing was written.
+fn retryable(method: http.Method, status: u16) -> bool {
+    match method {
+        .Post => status == 429,
+        .Delete => status == 429 || status == 0,
+        _ => status == 0 || status == 408 || status == 429 || status >= 500,
+    }
+}
+
+/// Sends `request`, again if that may help, and returns a successful answer with its whole body.
+fn send(config: Config, request: Request) -> http.ClientResponse
+    needs { Auth, http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    loop (attempt: u64 = 1) {
+        let failed = match (try attempt_once(config, request)) {
+            .Ok(answer) => return answer,
+            .Err(e) => e,
+        }
+        if failed.kind != .Other || !retryable(request.method, failed.status) || attempt >= config.attempts { fail failed }
+        objstore.backoff("", "", attempt - 1, config.max_backoff) catch { e => fail Failure { kind: e.kind, text: e.kind.text() } }
+        continue(attempt + 1)
+    }
+}
+
+fn attempt_once(config: Config, request: Request) -> http.ClientResponse needs { Auth, http.Client } fails { Failure } {
+    let token = Auth.token() catch { e => fail Failure { kind: e.kind, text: e.message.clone() } }
+    let sent = dressed(config, request, token) catch { e => fail Failure { status: 400, text: "invalid header: $e" } }
+    let opened = http.Client.open(sent) catch { e => fail unanswered(e) }
+    let (status, headers, body) = opened.into_parts()
+    defer http.Client.close_body_quiet(move body)
+    let good = status >= 200 && status < 300
+    let length: Option<u64> = if headers.get("Content-Length") is .Some(n) { (try std.num.parse_u64(n)).ok() } else { .None }
+    if good && request.range is .Some((offset, count)) {
+        if status != 206 && offset > 0 { fail Failure { status, text: "storage: partial request not satisfied" } }
+        // A server that ignores Range must not turn a small read into a whole download.
+        let from = headers.get("Content-Range") ?? "bytes 0-"
+        if length != .Some(count) || !from.starts_with("bytes $offset-") {
+            fail Failure { kind: .Range, status, text: objstore.Kind.Range.text() }
+        }
+    }
+    let data: Vec<u8> = Vec.with_capacity(std.num.min(length ?? 0, 64 << 20))
+    loop {
+        let chunk = http.Client.read_body(mut body, 1 << 20) catch {
+            e => {
+                if e is .Request { kind: .Cancelled, .. } { fail unanswered(e) }
+                if !good { break }
+                // ponytail: reads the object again from its start. Ask for the rest of this generation if that gets slow.
+                let why = if length is .Some(n) { "short read: got ${data.len()} bytes, object size is $n" } else { e.describe() }
+                fail Failure { text: why }
+            }
+        }
+        data.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    if !good { fail Failure { status, text: api_error(status, data, request.query.starts_with(MEDIA)) } }
+    if status == 200 && checksum(headers) is .Some(want) {
+        let got = std.hash.crc32c(data)
+        if got != want { fail Failure { text: "storage: bad CRC on read: got $got, want $want" } }
+    }
+    http.ClientResponse { status, headers, body: data }
+}
+
+fn dressed(config: Config, request: Request, token: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let question = if request.query.is_empty() { "" } else { "?" }
+    let sent = http.ClientRequest.new(request.method, "${config.endpoint}${request.path}$question${request.query}")
+        .with_timeout(http.ClientTimeout { headers_ms: config.timeout_ms, total_ms: config.timeout_ms, idle_ms: config.timeout_ms })
+        .with_max_response_bytes(std.u64.MAX)
+    if !token.is_empty() { sent = sent.with_bearer(token)? }
+    if request.range is .Some((offset, count)) { sent = sent.with_header("Range", "bytes=$offset-${offset + count - 1}")? }
+    if request.method is .Post {
+        // A reused connection may turn out to be closed. That would fail the write, since it can't be sent twice.
+        sent = sent.with_bytes_body(request.body.clone()).with_header("Content-Type", request.content_type)?
+            .with_header("Connection", "close")?
+    }
+    sent
+}
+
+/// No answer came back at all.
+fn unanswered(e: http.ClientError) -> Failure {
+    if e is .Request { kind: .Cancelled, .. } { return Failure { kind: .Cancelled, text: objstore.Kind.Cancelled.text() } }
+    Failure { text: e.describe() }
+}
+
+/// The CRC-32C of the whole object, unless the server unpacked it on the way.
+fn checksum(headers: http.ClientHeaders) -> Option<u32> {
+    if headers.get("X-Goog-Stored-Content-Encoding") == .Some("gzip") && headers.get("Content-Encoding") != .Some("gzip") {
+        return .None
+    }
+    for line in headers.get_all("X-Goog-Hash") {
+        for part in line.split(",") {
+            let hash = part.trim()
+            if !hash.starts_with("crc32c=") { continue }
+            let raw = std.enc.base64_decode_vec(hash[7..], .Standard) catch { std.Malformed { .. } => return .None }
+            if raw.len() == 4 { return .Some(std.bytes.load_u32_be(raw, 0)) }
+        }
+    }
+    .None
+}
+
+@derive(std.Json)
+struct ApiAnswer { error: ApiError }
+
+@derive(std.Json)
+struct ApiError {
+    @std.Json(omit_empty)
+    message: str
+    @std.Json(omit_empty)
+    errors: Vec<ApiCause>
+}
+
+@derive(std.Json)
+struct ApiCause {
+    @std.Json(omit_empty)
+    message: str
+    @std.Json(omit_empty)
+    reason: str
+}
+
+/// An error answer as Go's client prints it, which doesn't look into the answer to a `download`.
+fn api_error(status: u16, body: [u8], download: bool) -> str {
+    let raw = "googleapi: got HTTP response code $status with body: ${std.text.from_utf8_slice(body) ?? "(not text)"}"
+    if download { return raw }
+    let answer: ApiAnswer = std.json.decode_bytes(body) catch { std.json.Bad { .. } => return raw }
+    let e = answer.error
+    if e.message.is_empty() && e.errors.is_empty() { return raw }
+    let text = "googleapi: Error $status: ${e.message}"
+    if e.errors.is_empty() { return text }
+    if e.errors.len() == 1 && e.errors[0].message == e.message { return "$text, ${e.errors[0].reason}" }
+    text.push("\nMore details:\n")
+    for cause in e.errors { text.push("Reason: ${cause.reason}, Message: ${cause.message}\n") }
+    text
+}
+
+fn bucket_path(config: Config) -> str {
+    let path = "/storage/v1/b/"
+    std.enc.push_percent(mut path, config.bucket, .Component)
+    path
+}
+
+/// The slashes of a key are escaped too.
+fn object_path(config: Config, key: str) -> str {
+    let path = "${bucket_path(config)}/o/"
+    std.enc.push_percent(mut path, key, .Component)
+    path
+}
+
+/// Appends `name=value`, escaped.
+fn push_query(mut query: str, name: str, value: str) {
+    if !query.is_empty() { query.push("&") }
+    query.push(name)
+    query.push("=")
+    std.enc.push_percent(mut query, value, .Component)
+}
+
+fn is_generation(etag: str) -> bool { (std.num.parse_i64(etag) ?? 0) > 0 }
+
+/// Writes `key` in one request. `generation` is the one to replace, "0" for none, or empty for whatever is there.
+///
+/// ponytail: Go sends 16 MB and more in pieces and can carry on after a failure. Here the caller starts again.
+fn upload(config: Config, key: str, data: [u8], generation: str, options: objstore.Options)
+    needs { Auth, http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let query = ""
+    if !generation.is_empty() { push_query(mut query, "ifGenerationMatch", generation) }
+    if !options.kms_key.is_empty() { push_query(mut query, "kmsKeyName", options.kms_key) }
+    push_query(mut query, "name", key)
+    push_query(mut query, "uploadType", "multipart")
+    // The checksum lets the store refuse data that was damaged on the way.
+    let sum: std.bytes.Bytes = std.bytes.Bytes.new()
+    sum.push_u32_be(std.hash.crc32c(data))
+    let word = std.sys.Random.bytes(16) catch { _ => fail Failure { status: 400, text: "no random bytes" } }
+    let boundary = std.enc.base64_str(word, .UrlNoPad)
+    let body = std.bytes.Bytes.with_capacity(data.len() + 512 + key.len() * 2)
+    body.push_str("--$boundary\r\nContent-Type: application/json\r\n\r\n{\"contentType\":\"application/octet-stream\",\"crc32c\":\"")
+    body.push_str(std.enc.base64_str(sum, .Standard))
+    body.push_str("\"}\r\n--$boundary\r\nContent-Type: application/octet-stream\r\n\r\n")
+    body.push_bytes(data)
+    body.push_str("\r\n--$boundary--\r\n")
+    let _ = send(config, Request {
+        method: .Post, path: "/upload${bucket_path(config)}/o", query,
+        content_type: "multipart/related; boundary=$boundary", body: body.into_vec(),
+    })?
+}
+
+/// Reads `key`, unless its generation is still `known`.
+fn read(config: Config, key: str, known: str, range: Option<(u64, u64)>) -> http.ClientResponse
+    needs { Auth, http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let query = MEDIA
+    if !known.is_empty() { push_query(mut query, "ifGenerationNotMatch", known) }
+    send(config, Request { method: .Get, path: object_path(config, key), query, range })?
+}
+
+/// After a 404, which looks the same for a missing object and a missing bucket: the failure if it is the bucket.
+/// Any other answer, such as a 403 to someone who may read objects but not buckets, leaves the object missing.
+fn bucket_gone(config: Config) -> Option<Failure> needs { Auth, http.Client, std.sys.Clock, std.sys.Random } {
+    let look = try send(config, Request { method: .Get, path: bucket_path(config) })
+    if look is .Err(f) && f.status == 404 { .Some(f.missing(NO_BUCKET)) } else { .None }
+}
+
+fn delete_one(config: Config, key: str) needs { Auth, http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let _ = send(config, Request { method: .Delete, path: object_path(config, key) }) catch {
+        f => {
+            if f.status != 404 { fail f }
+            if bucket_gone(config) is .Some(gone) { fail gone.because(Failure { text: "$NO_OBJECT${f.text}" }) }
+            return
+        }
+    }
+}
+
+fn delete_all(config: Config, keys: [str])
+    needs { Auth, http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { objstore.DeleteError } {
+    let failures: Vec<objstore.DeleteFailure> = []
+    // ponytail: waits for the slowest of each 16 before the next.
+    loop (start: u64 = 0) {
+        if start >= keys.len() { break }
+        let end = std.num.min(start + DELETE_PARALLELISM, keys.len())
+        if std.tasks.scope_cancelled() {
+            let e = objstore.DeleteError.all(keys[start..], objstore.Error.new("delete-many", "", .Cancelled), true)
+            for f in e.failures { failures.push(f.clone()) }
+            break
+        }
+        let done = std.tasks.par_map(keys[start..end]) { key => (try delete_one(config, key)).err() }
+        for i in 0..done.len() {
+            if done[i] is .Some(why) {
+                let key = keys[start + i].clone()
+                failures.push(objstore.DeleteFailure { error: why.error("delete-many", key), key, unattempted: false })
+            }
+        }
+        continue(end)
+    }
+    if failures.len() > 0 { fail objstore.DeleteError { failures } }
+}
+
+@derive(std.Json)
+struct Listing {
+    @std.Json(omit_empty, rename: "nextPageToken")
+    token: str
+    @std.Json(omit_empty)
+    items: Vec<Item>
+    @std.Json(omit_empty)
+    prefixes: Vec<str>
+}
+
+@derive(std.Json)
+struct Item {
+    name: str
+    @std.Json(omit_empty)
+    size: str
+    @std.Json(omit_empty)
+    updated: str
+}
+
+/// One answer of the store. `limit` is what the caller wants of it.
+fn search(config: Config, prefix: str, after: str, limit: u64, delimiter: str, token: str) -> Listing
+    needs { Auth, http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let query = ""
+    if !delimiter.is_empty() { push_query(mut query, "delimiter", delimiter) }
+    push_query(mut query, "fields", if delimiter.is_empty() { "nextPageToken,items(name,size,updated)" } else { "nextPageToken,prefixes" })
+    // `startOffset` includes `after` itself, and one more tells whether any remain.
+    push_query(mut query, "maxResults", "${std.num.min(limit, objstore.MAX_LIST_PAGE - 2) + 2}")
+    if !token.is_empty() { push_query(mut query, "pageToken", token) }
+    if !prefix.is_empty() { push_query(mut query, "prefix", prefix) }
+    if !after.is_empty() { push_query(mut query, "startOffset", after) }
+    let answer = send(config, Request { method: .Get, path: "${bucket_path(config)}/o", query })?
+    std.json.decode_bytes(answer.body) catch { e => fail Failure { status: answer.status, text: "bad listing: $e" } }
+}
+
+/// Up to `limit` objects under `prefix` after `after`.
+fn objects(config: Config, prefix: str, after: str, limit: u64) -> objstore.Page<objstore.ObjectMeta>
+    needs { Auth, http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let items: Vec<objstore.ObjectMeta> = []
+    let token = ""
+    loop {
+        let page = search(config, prefix, after, limit, "", token)?
+        for i in 0..page.items.len() {
+            let o = page.items[i]
+            if o.name <= after { continue }
+            let size = std.num.parse_u64(o.size) catch { _ => fail Failure { status: 200, text: "bad listing: size ${o.size}" } }
+            let modified = std.time.parse_rfc3339(o.updated) catch {
+                _ => fail Failure { status: 200, text: "bad listing: time ${o.updated}" }
+            }
+            items.push(objstore.ObjectMeta { key: o.name.clone(), size, modified })
+            if items.len() == limit {
+                let more = i + 1 < page.items.len() || !page.token.is_empty()
+                return objstore.Page { items, next: if more { o.name.clone() } else { "" } }
+            }
+        }
+        if page.token.is_empty() { return objstore.Page { items, next: "" } }
+        token = page.token.clone()
+    }
+}
+
+/// Up to `limit` prefixes one level under `prefix`, after `after`. A page may hold none and still not be the last.
+fn prefixes(config: Config, prefix: str, after: str, limit: u64) -> objstore.Page<str>
+    needs { Auth, http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let items: Vec<str> = []
+    let token = ""
+    loop {
+        let page = search(config, prefix, after, limit, "/", token)?
+        for p in page.prefixes {
+            if p <= after { continue }
+            if items.len() == limit { return objstore.Page { next: items[items.len() - 1].clone(), items } }
+            items.push(p.clone())
+        }
+        if page.token.is_empty() { return objstore.Page { items, next: "" } }
+        token = page.token.clone()
+    }
+}

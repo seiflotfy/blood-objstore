@@ -1,0 +1,367 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace gcs.tests
+
+/// Gives `replies` in order, and the last one from then on. The stub below it records the requests.
+layer Script(move replies: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    let at: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let i = at.with { mut n => { n += 1; n - 1 } }
+        http.ClientStubCtrl.set_default_reply(.Some(replies[std.num.min(i, replies.len() - 1)].clone()))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+fn config() -> gcs.Config {
+    gcs.Config { bucket: "b", endpoint: "http://store", project_id: "p", max_backoff: std.time.millis(1) }
+}
+
+fn answer(status: u16, headers: [(str, str)], body: str) -> http.StubReply {
+    let all = http.ClientHeaders.new()
+    for h in headers { all.set(h.0, h.1) ?? () }
+    .Ok { status, headers: all, body: std.bytes.of_str(body) }
+}
+
+fn refusal(status: u16) -> http.StubReply {
+    answer(status, [], "{\"error\":{\"code\":$status,\"message\":\"msg & more\",\"errors\":[{\"message\":\"msg & more\",\"reason\":\"why\"}]}}")
+}
+
+/// An object of generation 7.
+fn object(body: str) -> http.StubReply {
+    answer(200, [("X-Goog-Generation", "7"), ("Content-Length", "${body.len()}")], body)
+}
+
+/// A 200 whose body stops after `sent`.
+fn cut(sent: str) -> http.StubReply {
+    let all = http.ClientHeaders.new()
+    all.set("Content-Length", "10") ?? ()
+    .BodyErr { status: 200, headers: all, prefix: std.bytes.of_str(sent), kind: .Transport { detail: "connection reset" } }
+}
+
+/// Each request as `METHOD URL`, without the endpoint.
+fn sent() -> Vec<str> needs { http.ClientStubCtrl } {
+    [r.url.replace("http://store", "${http.method_name(r.method)} ") for r in http.ClientStubCtrl.requests()]
+}
+
+fn sent_header(i: u64, name: str) -> str needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.requests()[i].headers.get(name) ?? ""
+}
+
+fn kind<T>(r: Result<T, objstore.Error>) -> Option<objstore.Kind> { if r is .Err(e) { .Some(e.kind) } else { .None } }
+
+test "only a conditional write that was refused is sent again" {
+    for (status, again) in [(429u16, true), (503, false), (408, false)] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([refusal(status), answer(200, [], "{}")]) } {
+                provide { gcs.Bucket(config()) } {
+                    let put = try objstore.put_if_absent("k", [1])
+                    assert put.is_ok() == again && http.ClientStubCtrl.request_count() == (if again { 2 } else { 1 })
+                    // A reused connection that turns out to be closed must not fail the write either.
+                    assert sent_header(0, "Connection") == "close"
+                }
+            }
+        }
+    }
+}
+
+test "reads and listings are sent again after a passing failure" {
+    for status in [408u16, 429, 500, 503] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([refusal(status), refusal(status), object("{}")]) } {
+                provide { gcs.Bucket(config()) } {
+                    assert objstore.get("k")?.len() == 2 && http.ClientStubCtrl.request_count() == 3
+                    assert objstore.list_page("", "", 5)?.items.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "attempts sets how often a request is sent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([refusal(503)]) } {
+            provide { gcs.Bucket(gcs.Config { attempts: 2, ..config() }) } {
+                assert (try objstore.get("k")).is_err() && http.ClientStubCtrl.request_count() == 2
+            }
+        }
+    }
+}
+
+test "only a failed precondition means another writer won" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+            refusal(412), refusal(412), refusal(404), answer(200, [], "{}"), refusal(404), refusal(404), refusal(404), refusal(409),
+        ]) } {
+            provide { gcs.Bucket(config()) } {
+                assert !objstore.put_if_absent("k", [1])? && !objstore.put_if_match("k", [1], "7")?
+                // The bucket is there, so only the object is gone.
+                assert !objstore.put_if_match("k", [1], "7")?
+                // Neither is.
+                assert kind(try objstore.put_if_match("k", [1], "7")) == .Some(.NotFound)
+                assert kind(try objstore.put_if_absent("k", [1])) == .Some(.NotFound)
+                assert (try objstore.put_if_match("k", [1], "7")).is_err()
+                assert sent()[2..4] == ["POST /upload/storage/v1/b/b/o?ifGenerationMatch=7&name=k&uploadType=multipart", "GET /storage/v1/b/b"]
+            }
+        }
+    }
+}
+
+test "an ETag that was never a generation matches nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([object("data")]) } {
+            provide { gcs.Bucket(config()) } {
+                for etag in ["", "\"abc\"", "0", "-7", "7x"] {
+                    assert !objstore.put_if_match("k", [1], etag)? && http.ClientStubCtrl.request_count() == 0
+                }
+                for etag in ["", "\"abc\"", "0"] { assert objstore.get_if_changed("k", etag)? is .Some(o) && o.etag == "7" }
+                assert sent()[2] == "GET /storage/v1/b/b/o/k?alt=media"
+            }
+        }
+    }
+}
+
+test "get_if_changed is one conditional request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([answer(304, [], ""), object("same"), object("new"), refusal(404), answer(304, [], "")]) } {
+            provide { gcs.Bucket(config()) } {
+                assert objstore.get_if_changed("k", "7")?.is_none()
+                // fake-gcs-server ignores the condition.
+                assert objstore.get_if_changed("k", "7")?.is_none()
+                assert objstore.get_if_changed("k", "6")? is .Some(o) && o.data == std.bytes.of_str("new") && o.etag == "7"
+                assert kind(try objstore.get_if_changed("k", "7")) == .Some(.NotFound)
+                // Nobody asked whether it changed.
+                assert (try objstore.get_if_changed("k", "")).is_err()
+                assert http.ClientStubCtrl.request_count() == 5 && sent()[2] == "GET /storage/v1/b/b/o/k?alt=media&ifGenerationNotMatch=6"
+            }
+        }
+    }
+}
+
+test "get_range takes only the range it asked for" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+            answer(206, [("Content-Range", "bytes 4-5/10"), ("Content-Length", "2")], "45"),
+            answer(206, [("Content-Range", "bytes 0-1/10"), ("Content-Length", "2")], "01"),
+            answer(206, [("Content-Range", "bytes 4-4/5"), ("Content-Length", "1")], "4"),
+            refusal(416),
+            answer(200, [("Content-Length", "10")], "0123456789"),
+        ]) } {
+            provide { gcs.Bucket(config()) } {
+                assert objstore.get_range("k", 4, 2)? == std.bytes.of_str("45") && sent_header(0, "Range") == "bytes=4-5"
+                for _ in 0u64..3 { assert kind(try objstore.get_range("k", 4, 2)) == .Some(.Range) }
+                // This one ignored the range.
+                assert kind(try objstore.get_range("k", 4, 2)) == .Some(.Other) && http.ClientStubCtrl.request_count() == 5
+            }
+        }
+    }
+}
+
+test "a body cut short is read again" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([cut("012"), object("0123456789"), cut("")]) } {
+            provide { gcs.Bucket(config()) } {
+                assert objstore.get("k")? == std.bytes.of_str("0123456789") && http.ClientStubCtrl.request_count() == 2
+                let failed = (try objstore.get("k")).err()
+                assert failed is .Some(e) && e.message == "store: get k: short read: got 0 bytes, object size is 10"
+                assert http.ClientStubCtrl.request_count() == 7
+            }
+        }
+    }
+}
+
+test "damaged data is not returned" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+            answer(200, [("X-Goog-Hash", "crc32c=mnG7TA==,md5=XUFAKrxLKna5cZ2REBfFkg==")], "hello"),
+            answer(200, [("X-Goog-Hash", "crc32c=mnG7TA==")], "jello"),
+        ]) } {
+            provide { gcs.Bucket(config()) } {
+                assert objstore.get("k")? == std.bytes.of_str("hello")
+                let failed = (try objstore.get("k")).err()
+                assert failed is .Some(e) && e.message.contains("storage: bad CRC on read: got ")
+            }
+        }
+    }
+}
+
+test "an upload carries its checksum, conditions and key" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([answer(200, [], "{}")]) } {
+            provide { gcs.Bucket(config()) } {
+                objstore.put("a b/ü", std.bytes.of_str("hello"), objstore.Options { kms_key: "projects/p/k" })?
+                assert objstore.put_if_absent("k", [1])?
+                assert sent() == ["POST /upload/storage/v1/b/b/o?kmsKeyName=projects%2Fp%2Fk&name=a%20b%2F%C3%BC&uploadType=multipart",
+                    "POST /upload/storage/v1/b/b/o?ifGenerationMatch=0&name=k&uploadType=multipart"]
+                let body = http.ClientStubCtrl.requests()[0].body
+                let text = if body is .Bytes { data } { std.text.from_utf8_slice(data)? } else { "" }
+                let mark = sent_header(0, "Content-Type").replace("multipart/related; boundary=", "")
+                assert text == "--$mark\r\nContent-Type: application/json\r\n\r\n{\"contentType\":\"application/octet-stream\",\"crc32c\":\"mnG7TA==\"}\r\n--$mark\r\nContent-Type: application/octet-stream\r\n\r\nhello\r\n--$mark--\r\n"
+            }
+        }
+    }
+}
+
+test "a page starts after the cursor and knows whether more remain" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+            answer(200, [], "{\"nextPageToken\":\"to/k=\",\"items\":[{\"name\":\"p/0\",\"size\":\"1\",\"updated\":\"2026-11-30T01:02:03Z\"},{\"name\":\"p/a\",\"size\":\"2\",\"updated\":\"2026-11-30T01:02:03.5Z\"}]}"),
+            answer(200, [], "{\"items\":[{\"name\":\"p/b\",\"size\":\"3\",\"updated\":\"2026-11-30T01:02:04Z\"}]}"),
+        ]) } {
+            provide { gcs.Bucket(config()) } {
+                // `startOffset` brings the cursor itself back.
+                let page = objstore.list_meta_page("p/", "p/0", 1)?
+                assert page.next == "p/a" && page.items.len() == 1 && page.items[0].key == "p/a" && page.items[0].size == 2
+                assert page.items[0].modified == std.time.parse_rfc3339("2026-11-30T01:02:03.5Z")?
+                assert sent()[0] == "GET /storage/v1/b/b/o?fields=nextPageToken%2Citems%28name%2Csize%2Cupdated%29&maxResults=3&prefix=p%2F&startOffset=p%2F0"
+                let last = objstore.list_page("p/", "p/a", 1)?
+                assert last.items == ["p/b"] && last.next == ""
+            }
+        }
+    }
+}
+
+test "a page fills up from as many answers as it takes" {
+    let one = answer(200, [], "{\"nextPageToken\":\"t\",\"items\":[{\"name\":\"a\",\"size\":\"1\",\"updated\":\"2026-11-30T01:02:03Z\"}]}")
+    let two = answer(200, [], "{\"items\":[{\"name\":\"b\",\"size\":\"1\",\"updated\":\"2026-11-30T01:02:03Z\"},{\"name\":\"c\",\"size\":\"1\",\"updated\":\"2026-11-30T01:02:03Z\"}]}")
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([one.clone(), two.clone(), one.clone(), two.clone(), answer(200, [], "{\"prefixes\":[\"a/\",\"b/\",\"c/\"]}")]) } {
+            provide { gcs.Bucket(config()) } {
+                let page = objstore.list_page("", "", 2)?
+                assert page.items == ["a", "b"] && page.next == "b"
+                assert objstore.list("")? == ["a", "b", "c"] && http.ClientStubCtrl.request_count() == 4
+                let prefixes = objstore.list_prefixes_page("", "a/", 1)?
+                assert prefixes.items == ["b/"] && prefixes.next == "b/"
+            }
+        }
+    }
+}
+
+test "a whole listing follows the server's token" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+            answer(200, [], "{\"nextPageToken\":\"to/k=\",\"prefixes\":[\"p/a/\"]}"), answer(200, [], "{\"nextPageToken\":\"t2\"}"),
+            answer(200, [], "{\"prefixes\":[\"p/b/\"]}"),
+        ]) } {
+            provide { gcs.Bucket(config()) } {
+                assert objstore.list_prefixes("p/")? == ["p/a/", "p/b/"] && http.ClientStubCtrl.request_count() == 3
+                assert sent()[1] == "GET /storage/v1/b/b/o?delimiter=%2F&fields=nextPageToken%2Cprefixes&maxResults=1000&pageToken=to%2Fk%3D&prefix=p%2F"
+            }
+        }
+    }
+}
+
+test "an answer that isn't a listing is not an empty bucket" {
+    for body in ["", "<html/>", "[]", "{\"items\":[{\"name\":\"k\"}]}", "{\"items\":[{\"name\":\"k\",\"size\":\"x\",\"updated\":\"2026-11-30T01:02:03Z\"}]}"] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([answer(200, [], body)]) } {
+                provide { gcs.Bucket(config()) } {
+                    assert (try objstore.list("")).is_err()
+                }
+            }
+        }
+    }
+}
+
+test "delete tells a missing object from a missing bucket" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([refusal(404), answer(200, [], "{}"), refusal(404), refusal(403), refusal(404)]) } {
+            provide { gcs.Bucket(config()) } {
+                objstore.delete("k")?
+                // Whoever may not look at the bucket still deleted nothing.
+                objstore.delete("k")?
+                let failed = (try objstore.delete("k")).err()
+                assert failed is .Some(e) && e.kind == .NotFound && e.message == "store: delete k: store: object not found: storage: bucket doesn't exist: googleapi: Error 404: msg & more, why: storage: object doesn't exist: googleapi: Error 404: msg & more, why"
+            }
+        }
+    }
+}
+
+test "delete_many reports every key that failed, in order" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([refusal(403)]) } {
+            provide { gcs.Bucket(config()) } {
+                let keys = ["k$i" for i in 0u64..40]
+                let failed = (try objstore.delete_many(keys)).err()
+                let failures = if failed is .Some(e) { e.failures.clone() } else { [] }
+                assert [f.key.clone() for f in failures] == keys
+                assert failures[39].error.message == "store: delete-many k39: store: access denied: googleapi: Error 403: msg & more, why"
+                assert !failures[0].unattempted && http.ClientStubCtrl.request_count() == 40
+            }
+        }
+    }
+}
+
+test "ensure_bucket creates only a missing bucket" {
+    for (first, then, requests, fine) in [(404u16, 409u16, 2u64, true), (404, 403, 2, false), (403, 409, 1, false)] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([refusal(first), refusal(then)]) } {
+                provide { gcs.Bucket(config()) } {
+                    assert (try objstore.ensure_bucket()).is_ok() == fine && http.ClientStubCtrl.request_count() == requests
+                    if requests == 2 { assert sent()[1] == "POST /storage/v1/b?project=p" }
+                }
+            }
+        }
+    }
+}
+
+/// What `op` reports when the store answers `status`.
+fn message_of(op: str, status: u16) -> str needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { objstore.Error } {
+    provide { gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([refusal(status)]) } {
+            provide { gcs.Bucket(gcs.Config { project_id: "", ..config() }) } {
+                let failed: Option<objstore.Error> = match op {
+                    "get" => (try objstore.get("k")).err(),
+                    "get-range" => (try objstore.get_range("k", 2, 4)).err(),
+                    "put" => (try objstore.put("k", [1])).err(),
+                    "put-if-match" => (try objstore.put_if_match("k", [1], "5")).err(),
+                    "list-page" => (try objstore.list_page("p/", "", 10)).err(),
+                    "ensure" => (try objstore.ensure_bucket()).err(),
+                    _ => (try objstore.drop_bucket()).err(),
+                }
+                if failed is .Some(e) { e.message.clone() } else { "" }
+            }
+        }
+    }
+}
+
+test "errors read as Go's do" {
+    // Copied from what Go's package printed for the same answers.
+    let raw = "{\"error\":{\"code\":404,\"message\":\"msg & more\",\"errors\":[{\"message\":\"msg & more\",\"reason\":\"why\"}]}}"
+    for (op, status, want) in [
+        ("get", 404u16, "store: get k: store: object not found: storage: object doesn't exist: googleapi: got HTTP response code 404 with body: $raw"),
+        ("get-range", 416, "store: get-range k: store: invalid object range: googleapi: got HTTP response code 416 with body: ${raw.replace("404", "416")}"),
+        ("put", 404, "store: put k: store: object not found: googleapi: Error 404: msg & more, why"),
+        ("put", 403, "store: put k: store: access denied: googleapi: Error 403: msg & more, why"),
+        ("put-if-match", 404, "store: put-if-match k: store: object not found: storage: bucket doesn't exist: googleapi: Error 404: msg & more, why: googleapi: Error 404: msg & more, why"),
+        ("list-page", 404, "store: list-page p/: store: object not found: storage: bucket doesn't exist: googleapi: Error 404: msg & more, why"),
+        ("ensure", 403, "store: head-bucket b: store: access denied: googleapi: Error 403: msg & more, why"),
+        ("ensure", 404, "store: create-bucket b: store: object not found: Config.project_id is empty: storage: bucket doesn't exist: googleapi: Error 404: msg & more, why"),
+        ("drop", 403, "store: drop-bucket b: store: access denied: store: list-page : store: access denied: googleapi: Error 403: msg & more, why"),
+        ("drop", 404, ""),
+    ] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } { assert message_of(op, status)? == want }
+    }
+}
+
+test "a bucket needs a name" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, gcs.Auth.None, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let made = try { provide { gcs.Bucket(gcs.Config { bucket: "" }) } { () } }
+        assert made is .Err(e) && e.message == "gcs: empty bucket name"
+    }
+}
+
+/// Needs fake-gcs-server: `OBJSTORE_TEST_GCS=http://127.0.0.1:4443`.
+test "an emulator passes the conformance checks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let endpoint = std.sys.Env.var("OBJSTORE_TEST_GCS") ?? ""
+        if endpoint.is_empty() { return }
+        provide { gcs.Auth.None, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+            let bucket = "blood-gcs-${std.sys.Clock.wall().ns}"
+            provide { gcs.Bucket(gcs.Config { bucket, endpoint, project_id: "test" }) } {
+                objstore.ensure_bucket()?
+                objstore.conformance.all()?
+                objstore.drop_bucket()?
+            }
+        }
+    }
+}

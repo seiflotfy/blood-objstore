@@ -1,0 +1,101 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace gcs
+
+const METADATA_URL: str = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+
+const REFRESH_URL: str = "https://oauth2.googleapis.com/token"
+
+/// Where the access token of each request comes from.
+pub shareable service Auth {
+    /// Empty to send none.
+    fn token() -> str fails { objstore.Error }
+}
+
+/// No credentials, for an emulator or a public bucket.
+pub layer Auth.None: Auth {
+    fn token() -> str { "" }
+}
+
+/// One access token, such as from `gcloud auth print-access-token`. Google's expire after an hour.
+pub layer Auth.Token(move value: str): Auth {
+    fn token() -> str { value.clone() }
+}
+
+/// Google's Application Default Credentials, with `path` from `gcs.credentials_path()`. An empty path asks the Google Cloud
+/// machine this runs on for its service account.
+///
+/// Only a user's credentials work from a file. A service account's key signs with RSA, which Blood has no code for.
+/// Asking the machine goes over plain `http://` to a private address, so the `http.Client` must allow both.
+pub layer Auth.Default(move path: str): Auth needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let held: std.sync.Mutex<Held> = std.sync.Mutex.new(Held { token: "", until: 0 })
+    fn token() -> str fails { objstore.Error } {
+        // The lock also makes everyone wait for one renewal instead of each asking for their own.
+        held.with_try { mut h =>
+            if h.token.is_empty() || std.sys.Clock.now() >= h.until {
+                let grant = fetch_token(path)?
+                h.token = grant.access_token.clone()
+                // Renewed a little early, so that no request leaves with a token about to expire.
+                h.until = std.sys.Clock.now() + std.num.max(grant.expires_in - 225, 0).to_u64() * 1_000_000_000
+            }
+            h.token.clone()
+        }
+    }
+}
+
+struct Held {
+    token: str
+    /// By the monotonic clock.
+    until: u64
+}
+
+@derive(std.Json)
+struct Grant {
+    access_token: str
+    expires_in: i64
+}
+
+/// The credentials file.
+@derive(std.Json)
+struct Account {
+    @std.Json(rename: "type")
+    kind: str
+    @std.Json(omit_empty)
+    client_id: str
+    @std.Json(omit_empty)
+    client_secret: str
+    @std.Json(omit_empty)
+    refresh_token: str
+}
+
+fn no_token(why: str) -> objstore.Error { objstore.Error { kind: .AccessDenied, message: "gcs: no access token: $why" } }
+
+/// The file that `GOOGLE_APPLICATION_CREDENTIALS` names, or else the one that `gcloud auth application-default login` writes.
+/// Empty if there is neither.
+pub fn credentials_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("GOOGLE_APPLICATION_CREDENTIALS") is .Some(named) && !named.is_empty() { return named.clone() }
+    let usual = "${std.sys.Env.var("HOME") ?? ""}/.config/gcloud/application_default_credentials.json"
+    if std.sys.Fs.exists(usual) ?? false { usual } else { "" }
+}
+
+fn fetch_token(path: str) -> Grant needs { http.Client, std.sys.Fs } fails { objstore.Error } {
+    if path.is_empty() {
+        let ask = http.ClientRequest.get(METADATA_URL).with_header("Metadata-Flavor", "Google") catch { e => fail no_token("$e") }
+        return exchange(ask)?
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail no_token("can't read $path") }
+    let account: Account = std.json.decode(text) catch { _ => fail no_token("$path isn't a credentials file") }
+    if account.kind != "authorized_user" { fail no_token("$path holds \"${account.kind}\" credentials, which aren't supported") }
+    let form = "grant_type=refresh_token"
+    push_query(mut form, "client_id", account.client_id)
+    push_query(mut form, "client_secret", account.client_secret)
+    push_query(mut form, "refresh_token", account.refresh_token)
+    let ask = http.ClientRequest.post(REFRESH_URL).with_text_body(form)
+        .with_header("Content-Type", "application/x-www-form-urlencoded") catch { e => fail no_token("$e") }
+    exchange(ask)?
+}
+
+fn exchange(move ask: http.ClientRequest) -> Grant needs { http.Client } fails { objstore.Error } {
+    let answer = http.Client.execute(ask) catch { e => fail no_token(e.describe()) }
+    if answer.status != 200 { fail no_token("got HTTP response code ${answer.status}") }
+    std.json.decode_bytes(answer.body) catch { _ => fail no_token("the answer holds none") }
+}
