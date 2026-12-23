@@ -1,0 +1,158 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace objstore
+
+priv struct Stored {
+    data: Vec<u8>
+    modified: std.time.Timestamp
+}
+
+priv struct Bucket {
+    exists: bool
+    objects: Map<str, Stored>
+}
+
+/// A bucket in process memory, for tests and for data that need not outlive the process. It exists and is empty
+/// at first. An ETag is the hex SHA-256 of the content.
+pub layer Backend.Memory: Backend needs { std.sys.Clock } {
+    let bucket: std.sync.Mutex<Bucket> = std.sync.Mutex.new(Bucket { exists: true, objects: Map.new() })
+    fn put(key: str, data: [u8], options: Options) fails { Error } {
+        check_scope("put", key)?
+        if key.is_empty() { fail Error.new("put", key, .InvalidKey) }
+        let object = Stored { data: data.to_vec(), modified: now() }
+        bucket.with_try { mut b =>
+            if !b.exists { fail Error.new("put", key, .NotFound) }
+            b.objects.insert(key.clone(), move object)
+        }
+    }
+    fn put_if_absent(key: str, data: [u8], options: Options) -> bool fails { Error } {
+        check_scope("put-if-absent", key)?
+        if key.is_empty() { fail Error.new("put-if-absent", key, .InvalidKey) }
+        let object = Stored { data: data.to_vec(), modified: now() }
+        bucket.with_try { mut b =>
+            if !b.exists { fail Error.new("put-if-absent", key, .NotFound) }
+            if b.objects.contains(key) { false } else {
+                b.objects.insert(key.clone(), move object)
+                true
+            }
+        }
+    }
+    fn put_if_match(key: str, data: [u8], etag: str, options: Options) -> bool fails { Error } {
+        check_scope("put-if-match", key)?
+        let object = Stored { data: data.to_vec(), modified: now() }
+        bucket.with_try { mut b =>
+            if !b.exists { fail Error.new("put-if-match", key, .NotFound) }
+            let same = if b.objects.get_view(key) is .Some(old) { content_etag(old.data) == etag } else { false }
+            if same { b.objects.insert(key.clone(), move object) }
+            same
+        }
+    }
+    fn get(key: str, options: Options) -> Vec<u8> fails { Error } {
+        check_scope("get", key)?
+        bucket.with_try { mut b => find(b, "get", key)?.data.clone() }
+    }
+    fn get_range(key: str, offset: u64, length: u64, options: Options) -> Vec<u8> fails { Error } {
+        check_scope("get-range", key)?
+        bucket.with_try { mut b =>
+            let object = find(b, "get-range", key)?
+            let size = object.data.len()
+            if offset > size || length > size - offset { fail Error.new("get-range", key, .Range) }
+            object.data[offset..offset + length].to_vec()
+        }
+    }
+    fn get_with_etag(key: str, options: Options) -> Object fails { Error } {
+        check_scope("get-with-etag", key)?
+        let data = bucket.with_try { mut b => find(b, "get-with-etag", key)?.data.clone() }
+        let etag = content_etag(data)
+        Object { data, etag }
+    }
+    fn get_if_changed(key: str, etag: str, options: Options) -> Option<Object> fails { Error } {
+        check_scope("get-if-changed", key)?
+        let data = bucket.with_try { mut b => find(b, "get-if-changed", key)?.data.clone() }
+        let current = content_etag(data)
+        if current == etag { .None } else { .Some(Object { data, etag: current }) }
+    }
+    fn list_page(prefix: str, after: str, limit: u64, options: Options) -> Page<str> fails { Error } {
+        check_scope("list-page", prefix)?
+        let names: Vec<str> = bucket.with_try { mut b =>
+            if !b.exists { fail Error.new("list-page", prefix, .NotFound) }
+            [key.clone() for key in b.objects.keys_view() if key.starts_with(prefix) && key > after]
+        }
+        first_page(move names, limit)
+    }
+    fn list_prefixes_page(prefix: str, after: str, limit: u64, options: Options) -> Page<str> fails { Error } {
+        check_scope("list-prefixes-page", prefix)?
+        let names: Set<str> = Set.new()
+        bucket.with_try { mut b =>
+            if !b.exists { fail Error.new("list-prefixes-page", prefix, .NotFound) }
+            for key in b.objects.keys_view() {
+                if !key.starts_with(prefix) { continue }
+                let slash = key.find_from("/", prefix.len()) ?? key.len()
+                if slash < key.len() && key[..slash + 1] > after { names.insert(key[..slash + 1].clone()) }
+            }
+        }
+        first_page(names.items_view().to_vec(), limit)
+    }
+    fn list_meta_page(prefix: str, after: str, limit: u64, options: Options) -> Page<ObjectMeta> fails { Error } {
+        check_scope("list-meta-page", prefix)?
+        bucket.with_try { mut b =>
+            if !b.exists { fail Error.new("list-meta-page", prefix, .NotFound) }
+            let page = first_page([key.clone() for key in b.objects.keys_view() if key.starts_with(prefix) && key > after], limit)
+            let items: Vec<ObjectMeta> = []
+            for key in page.items {
+                let object = find(b, "list-meta-page", key)?
+                items.push(ObjectMeta { key: key.clone(), size: object.data.len(), modified: object.modified })
+            }
+            Page { items, next: page.next }
+        }
+    }
+    fn delete(key: str, options: Options) fails { Error } {
+        check_scope("delete", key)?
+        bucket.with_try { mut b =>
+            if !b.exists { fail Error.new("delete", key, .NotFound) }
+            let _ = b.objects.remove(key)
+        }
+    }
+    fn delete_many(keys: [str], options: Options) fails { DeleteError } {
+        if std.tasks.scope_cancelled() { fail DeleteError.all(keys, Error.new("delete-many", "", .Cancelled), true) }
+        bucket.with_try { mut b =>
+            if !b.exists { fail DeleteError.all(keys, Error.new("delete-many", "", .NotFound), true) }
+            for key in keys { let _ = b.objects.remove(key) }
+        }
+    }
+    fn ensure_bucket() fails { Error } {
+        check_scope("create-bucket", "mem")?
+        bucket.with { mut b => b.exists = true }
+    }
+    fn drop_bucket() fails { Error } {
+        check_scope("drop-bucket", "mem")?
+        bucket.with { mut b => b = Bucket { exists: false, objects: Map.new() } }
+    }
+}
+
+priv fn find(bucket: Bucket, op: str, key: str) -> view Stored from { bucket } fails { Error } {
+    if !bucket.exists { fail Error.new(op, key, .NotFound) }
+    let .Some(object) = bucket.objects.get_view(key) else { fail Error.new(op, key, .NotFound) }
+    object
+}
+
+/// The first `limit` names in byte order.
+priv fn first_page(move names: Vec<str>, limit: u64) -> Page<str> {
+    names.sort()
+    let next = ""
+    if names.len() > limit {
+        names.truncate(limit)
+        next = names[limit - 1].clone()
+    }
+    Page { items: names, next }
+}
+
+// Calling the clock straight from the layer fails to compile in Blood 0.0.19 (`unsigned_dep`).
+priv fn now() -> std.time.Timestamp needs { std.sys.Clock } { std.sys.Clock.wall() }
+
+/// Fails if the caller's task scope was cancelled, as Go's backends do for a cancelled context.
+priv fn check_scope(op: str, key: str) fails { Error } {
+    if std.tasks.scope_cancelled() { fail Error.new(op, key, .Cancelled) }
+}
+
+/// The hex SHA-256 of `data`.
+priv fn content_etag(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }

@@ -1,0 +1,377 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace objstore
+
+/// A bucket in the directory `dir`, one file per object. Go's file store can use the same directory at the
+/// same time.
+///
+/// A write is synced to disk before it returns. An ETag is the hex SHA-256 of the content, so `put_if_match` and
+/// `get_if_changed` read the whole file. Keys with an empty, `.` or `..` part are invalid, and so are parts named
+/// `.lock` or starting with `.tmp-`.
+pub layer Backend.File(move dir: str): Backend needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    /// Directories that this process has synced all the way up to the bucket.
+    let durable: std.sync.Mutex<Set<str>> = std.sync.Mutex.new(Set.new())
+    fn put(key: str, data: [u8], options: Options) fails { Error } {
+        let path = file_path(dir, "put", key)?
+        check_scope("put", key)?
+        let temp = write_temp(dir, path, data, "put", key)?
+        defer remove_quiet(temp)
+        let lock = KeyLock.take(dir, "put", key)?
+        defer lock.release()
+        std.sys.Fs.rename(temp, path) catch { e => fail file_error("put", key, e) }
+        sync_published(dir, durable, path) catch { e => fail file_error("put", key, e) }
+    }
+    fn put_if_absent(key: str, data: [u8], options: Options) -> bool fails { Error } {
+        let path = file_path(dir, "put-if-absent", key)?
+        check_scope("put-if-absent", key)?
+        let temp = write_temp(dir, path, data, "put-if-absent", key)?
+        defer remove_quiet(temp)
+        let lock = KeyLock.take(dir, "put-if-absent", key)?
+        defer lock.release()
+        // A link publishes the whole file or fails, so a crash can't leave half a winner.
+        let won = try {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(path))?
+            true
+        } catch { e => if e.kind is .Exists { false } else { fail file_error("put-if-absent", key, e) } }
+        // Whoever won may not have finished syncing, so a loser syncs too.
+        sync_published(dir, durable, path) catch {
+            e => fail Error { landed: won, ..file_error("put-if-absent", key, e) }
+        }
+        won
+    }
+    fn put_if_match(key: str, data: [u8], etag: str, options: Options) -> bool fails { Error } {
+        let path = file_path(dir, "put-if-match", key)?
+        check_scope("put-if-match", key)?
+        let temp = write_temp(dir, path, data, "put-if-match", key)?
+        defer remove_quiet(temp)
+        let lock = KeyLock.take(dir, "put-if-match", key)?
+        defer lock.release()
+        let current = try { std.sys.Fs.read(path)? } catch {
+            e => if e.kind is .NotFound { return false } else { fail file_error("put-if-match", key, e) }
+        }
+        if content_etag(current) != etag { return false }
+        check_scope("put-if-match", key)?
+        std.sys.Fs.rename(temp, path) catch { e => fail file_error("put-if-match", key, e) }
+        sync_published(dir, durable, path) catch {
+            e => fail Error { landed: true, ..file_error("put-if-match", key, e) }
+        }
+        true
+    }
+    fn get(key: str, options: Options) -> Vec<u8> fails { Error } { read_object(dir, "get", key)? }
+    fn get_range(key: str, offset: u64, length: u64, options: Options) -> Vec<u8> fails { Error } {
+        let path = file_path(dir, "get-range", key)?
+        check_scope("get-range", key)?
+        read_range(path, offset, length) catch {
+            e => fail if e.kind is .UnexpectedEof { Error.new("get-range", key, .Range) } else { file_error("get-range", key, e) }
+        }
+    }
+    fn get_with_etag(key: str, options: Options) -> Object fails { Error } {
+        let data = read_object(dir, "get-with-etag", key)?
+        let etag = content_etag(data)
+        Object { data, etag }
+    }
+    fn get_if_changed(key: str, etag: str, options: Options) -> Option<Object> fails { Error } {
+        let data = read_object(dir, "get-if-changed", key)?
+        let current = content_etag(data)
+        if current == etag { .None } else { .Some(Object { data, etag: current }) }
+    }
+    fn list_page(prefix: str, after: str, limit: u64, options: Options) -> Page<str> fails { Error } {
+        let found = list_files(dir, prefix, after, limit, false, "list-page")?
+        cut_page(move found, limit)
+    }
+    fn list_prefixes_page(prefix: str, after: str, limit: u64, options: Options) -> Page<str> fails { Error } {
+        let found = list_files(dir, prefix, after, limit, true, "list-prefixes-page")?
+        cut_page(move found, limit)
+    }
+    fn list_meta_page(prefix: str, after: str, limit: u64, options: Options) -> Page<ObjectMeta> fails { Error } {
+        let page = cut_page(list_files(dir, prefix, after, limit, false, "list-meta-page")?, limit)
+        let items: Vec<ObjectMeta> = []
+        for key in page.items {
+            let stat = try { std.sys.Fs.stat(std.path.join(dir, key))? } catch {
+                // Deleted since the listing.
+                e => if e.kind is .NotFound { continue } else { fail file_error("list-meta-page", key, e) }
+            }
+            items.push(ObjectMeta { key: key.clone(), size: stat.len, modified: stat.modified })
+        }
+        Page { items, next: page.next }
+    }
+    fn delete(key: str, options: Options) fails { Error } {
+        let parent = delete_file(dir, "delete", key)?
+        if parent is .Some(p) { sync_dir(p) catch { e => fail file_error("delete", key, e) } }
+    }
+    fn delete_many(keys: [str], options: Options) fails { DeleteError } {
+        let failures: Vec<DeleteFailure> = []
+        // Each directory is synced once, after its files are gone.
+        let parents: Vec<Option<str>> = []
+        for i in 0..keys.len() {
+            let parent = try { delete_file(dir, "delete-many", keys[i])? } catch {
+                e => {
+                    let cancelled = e.kind == .Cancelled
+                    failures.push(DeleteFailure { key: keys[i].clone(), error: e.clone(), unattempted: cancelled })
+                    for rest in keys[i + 1..] {
+                        failures.push(DeleteFailure { key: rest.clone(), error: e.clone(), unattempted: true })
+                    }
+                    break
+                }
+            }
+            parents.push(parent)
+        }
+        let synced: Map<str, Option<std.sys.IoError>> = Map.new()
+        let unsynced: Vec<DeleteFailure> = []
+        for i in 0..parents.len() {
+            let .Some(parent) = parents[i] else { continue }
+            if !synced.contains(parent) { synced.insert(parent.clone(), (try sync_dir(parent)).err()) }
+            if synced.get_cloned(parent) is .Some(.Some(e)) {
+                unsynced.push(DeleteFailure { key: keys[i].clone(), error: file_error("delete-many", keys[i], e), unattempted: false })
+            }
+        }
+        unsynced.append_move(move failures)
+        if unsynced.len() > 0 { fail DeleteError { failures: unsynced } }
+    }
+    fn ensure_bucket() fails { Error } {
+        check_scope("create-bucket", dir)?
+        create_bucket(dir) catch { e => fail file_error("create-bucket", dir, e) }
+    }
+    fn drop_bucket() fails { Error } {
+        check_scope("drop-bucket", dir)?
+        std.sys.Fs.remove_tree(dir) catch { e => fail file_error("drop-bucket", dir, e) }
+        durable.with { mut d => d = Set.new() }
+        let parent = std.path.parent(dir) ?? "."
+        sync_dir(parent) catch { e => if !(e.kind is .NotFound) { fail file_error("drop-bucket", dir, e) } }
+    }
+}
+
+priv fn file_error(op: str, key: str, e: std.sys.IoError) -> Error {
+    match e.kind {
+        .NotFound | .NotDir => Error.new(op, key, .NotFound)
+        _ => Error.because(op, key, .Other, "$e")
+    }
+}
+
+/// Whether the store uses this file name itself: for the bucket's lock, the key locks and temporary files.
+priv fn reserved(name: str) -> bool { name == ".lock" || name.starts_with(".tmp-") }
+
+/// Where `key` is stored. Keys become paths, so anything that could leave the bucket or name another key's file
+/// is refused.
+priv fn file_path(dir: str, op: str, key: str) -> str fails { Error } {
+    for part in key.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.contains("\0") || reserved(part) {
+            fail Error.because(op, key, .InvalidKey, "store: invalid key \"$key\"")
+        }
+    }
+    std.path.join(dir, key)
+}
+
+/// A leftover temporary file is harmless: listings skip it.
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+priv fn sync_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+}
+
+/// Writes `data` to a synced temporary file beside `path` and returns its name. Only `ensure_bucket` creates the
+/// bucket itself.
+priv fn write_temp(dir: str, path: str, data: [u8], op: str, key: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let id = std.sys.Random.bytes(12) catch { _ => fail Error.because(op, key, .Other, "no random bytes") }
+    let temp = ""
+    try {
+        let _ = std.sys.Fs.stat(dir)?
+        let parent = std.path.parent(path) ?? dir
+        std.sys.Fs.make_dir_all(parent)?
+        temp = std.path.join(parent, ".tmp-${std.enc.hex_str(id)}")
+        write_synced(temp, data)?
+    } catch {
+        e => {
+            if !temp.is_empty() { remove_quiet(temp) }
+            fail file_error(op, key, e)
+        }
+    }
+    temp
+}
+
+priv fn write_synced(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Syncs the directory a file was just published in, and the first time, every directory up to the bucket. That
+/// way an acknowledged write never relies on another process's sync.
+priv fn sync_published(dir: str, durable: std.sync.Mutex<Set<str>>, path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? dir
+    let synced = durable.with { mut d => d.contains(parent) }
+    if synced {
+        sync_dir(parent) catch {
+            e => {
+                // Forget it, so that a retry pays for the sync again.
+                durable.with { mut d => let _ = d.remove(parent) }
+                fail e
+            }
+        }
+        return
+    }
+    let chain: Vec<str> = [parent.clone()]
+    while chain[chain.len() - 1] != dir {
+        let Some(up) = (try std.path.parent(chain[chain.len() - 1])).ok() else { break }
+        chain.push(up)
+    }
+    for d in chain { sync_dir(d)? }
+    durable.with { mut d => for each in chain { let _ = d.insert(each.clone()) } }
+}
+
+/// Go's locks for one key: a shared one on the bucket and an exclusive one on the key's stripe, one of 256.
+priv linear struct KeyLock {
+    bucket: std.os.Fd
+    stripe: std.os.Fd
+}
+
+priv fn KeyLock.take(dir: str, op: str, key: str) -> KeyLock
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let bucket = lock_file(std.path.join(dir, ".lock"), .SharedNonBlocking, op, key)?
+    let hash = std.crypto.sha256(std.bytes.of_str(key))
+    let stripe = lock_file(std.path.join(dir, ".tmp-lock-${std.enc.hex_str(hash[0..1])}"), .ExclusiveNonBlocking, op, key) catch {
+        e => {
+            std.sys.Fs.close_quiet(move bucket)
+            fail e
+        }
+    }
+    KeyLock { bucket, stripe }
+}
+
+/// Closing the files releases the locks.
+priv fn KeyLock.release(move lock: KeyLock) needs { std.sys.Fs } {
+    let KeyLock { bucket, stripe } = move lock
+    std.sys.Fs.close_quiet(move stripe)
+    std.sys.Fs.close_quiet(move bucket)
+}
+
+/// Polls, because a blocking lock wouldn't notice a cancelled scope.
+priv fn lock_file(path: str, how: std.os.FlockMode, op: str, key: str) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    check_scope(op, key)?
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail file_error(op, key, e) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    loop {
+        let busy = try {
+            std.sys.Fs.lock(fd, how)?
+            false
+        } catch { e => if e.kind is .WouldBlock { true } else { fail file_error(op, key, e) } }
+        check_scope(op, key)?
+        if !busy { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fd
+}
+
+priv fn read_object(dir: str, op: str, key: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let path = file_path(dir, op, key)?
+    check_scope(op, key)?
+    std.sys.Fs.read(path) catch { e => fail file_error(op, key, e) }
+}
+
+/// Fails with `UnexpectedEof` if the file doesn't hold the whole range.
+priv fn read_range(path: str, offset: u64, length: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if offset > size || length > size - offset { fail std.sys.io(.UnexpectedEof, path) }
+    std.sys.Fs.read_exact_at(fd, offset, length)?
+}
+
+/// Removes the file and returns the directory to sync, if there is one.
+priv fn delete_file(dir: str, op: str, key: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let path = file_path(dir, op, key)?
+    let lock = KeyLock.take(dir, op, key)?
+    defer lock.release()
+    let parent = std.path.parent(path) ?? dir
+    try { std.sys.Fs.remove(path)? } catch {
+        e => {
+            if !(e.kind is .NotFound | .NotDir) { fail file_error(op, key, e) }
+            // An earlier delete may have failed to sync, so sync the directory if it is there.
+            if !(std.sys.Fs.exists(parent) ?? false) { return .None }
+        }
+    }
+    .Some(parent)
+}
+
+/// Creates the directory and syncs it and every directory above it that this process may open.
+priv fn create_bucket(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let at = std.sys.Fs.resolve(dir)?
+    sync_dir(at)?
+    loop {
+        let Some(up) = (try std.path.parent(at)).ok() else { return }
+        if up == at || up.is_empty() { return }
+        sync_dir(up) catch { e => if e.kind is .Denied { return } else { fail e } }
+        at = up
+    }
+}
+
+priv fn cut_page(move found: Vec<str>, limit: u64) -> Page<str> {
+    let next = ""
+    if found.len() > limit {
+        found.truncate(limit)
+        next = found[limit - 1].clone()
+    }
+    Page { items: found, next }
+}
+
+/// Up to `limit + 1` keys, or child prefixes, in byte order.
+priv fn list_files(dir: str, prefix: str, after: str, limit: u64, prefixes: bool, op: str) -> Vec<str>
+    needs { std.sys.Fs } fails { Error } {
+    check_scope(op, prefix)?
+    let found: Vec<str> = []
+    // Start in the deepest directory `prefix` names.
+    let parts = prefix.split("/")
+    let start = ""
+    for part in parts[..parts.len() - 1] {
+        // No valid key is under these.
+        if part.is_empty() || part == "." || part == ".." { return found }
+        start.push(part)
+        start.push("/")
+    }
+    let _ = walk(dir, start, prefix, after, limit, prefixes, mut found, op) catch {
+        e => {
+            // A missing directory is an empty listing, unless the bucket itself is missing.
+            if e.kind != .NotFound || !(std.sys.Fs.exists(dir) ?? false) { fail e }
+            false
+        }
+    }
+    found
+}
+
+/// Visits the directory `at`, a key prefix ending in `/` or empty, in key order. A directory sorts as its name
+/// with a `/`, where its keys sort. Returns whether `found` is full.
+priv fn walk(dir: str, at: str, prefix: str, after: str, limit: u64, prefixes: bool, mut found: Vec<str>, op: str) -> bool
+    needs { std.sys.Fs } fails { Error } {
+    check_scope(op, prefix)?
+    let entries = std.sys.Fs.list(std.path.join(dir, at)) catch { e => fail file_error(op, prefix, e) }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.kind is .Dir { names.push("$at${entry.name}/") } else if !reserved(entry.name) { names.push("$at${entry.name}") }
+    }
+    names.sort()
+    for name in names {
+        if !name.starts_with(prefix) { continue }
+        let is_dir = name.ends_with("/")
+        if !is_dir {
+            if !prefixes && name > after { found.push(name.clone()) }
+        } else if prefixes {
+            // Only a prefix with an object under it counts.
+            let inside: Vec<str> = []
+            if name > after {
+                walk(dir, name, name, "", 0, false, mut inside, op)? catch { e => if e.kind != .NotFound { fail e } else { false } }
+                if inside.len() > 0 { found.push(name.clone()) }
+            }
+        } else if name > after || after.starts_with(name) {
+            // The directory may be gone by now.
+            let full = walk(dir, name, prefix, after, limit, false, mut found, op) catch { e => if e.kind != .NotFound { fail e } else { false } }
+            if full { return true }
+        }
+        if found.len() > limit { return true }
+    }
+    false
+}

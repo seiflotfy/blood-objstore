@@ -1,0 +1,13 @@
+// Partly ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace objstore.file_tests
+
+test "Backend.File conforms" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("objstore")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { objstore.Backend.File("${temp.path()}/bucket") } {
+            objstore.ensure_bucket()?
+            objstore.conformance.all()?
+        }
+    }
+}

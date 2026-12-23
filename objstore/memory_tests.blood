@@ -1,0 +1,12 @@
+// Partly ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace objstore.memory_tests
+
+test "Backend.Memory conforms" {
+    provide { std.sys.Clock.Live, objstore.Backend.Memory } { objstore.conformance.all()? }
+}
+
+test "an empty key is invalid" {
+    provide { std.sys.Clock.Fixed, objstore.Backend.Memory } {
+        assert (try objstore.put("", [])).err() is .Some(e) && e.kind == .InvalidKey
+    }
+}

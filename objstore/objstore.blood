@@ -1,0 +1,366 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+
+/// One object-storage bucket with compare-and-swap. A `Backend` layer picks the store, and the functions here
+/// work on whichever one is provided.
+namespace objstore
+
+/// The largest `limit` for `list_page`, `list_meta_page` and `list_prefixes_page`: S3's own page size.
+pub const MAX_LIST_PAGE: u64 = 1000
+
+/// Go's largest offset, which stores reject ranges beyond.
+const MAX_OFFSET: u64 = 9_223_372_036_854_775_807
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// The object or the bucket is missing.
+    NotFound
+    /// The range is empty or not inside the object.
+    Range
+    /// The backend refuses to store this key.
+    InvalidKey
+    /// Another conditional write on the key was in flight, so the store never decided this one. Retry.
+    Conflict
+    /// The store refused the request, or the object's KMS key is out of reach.
+    AccessDenied
+    /// The backend doesn't have this operation.
+    Unsupported
+    /// The task scope was cancelled.
+    Cancelled
+    Other
+}
+
+/// Go's text for each kind.
+pub fn Kind.text(k: Kind) -> str {
+    match k {
+        .NotFound => "store: object not found"
+        .Range => "store: invalid object range"
+        .InvalidKey => "store: invalid key"
+        .Conflict => "store: conditional write conflict, retry"
+        .AccessDenied => "store: access denied"
+        .Unsupported => "unsupported operation"
+        .Cancelled => "context canceled"
+        .Other => "store: failed"
+    }
+}
+
+@derive(Eq)
+pub struct Error {
+    pub kind: Kind
+    /// Names the operation and the key, as in Go: `store: get a/b: store: object not found`.
+    pub message: str
+    /// A conditional write whose object is visible but not proven durable. Retrying the same write settles it.
+    pub landed: bool = false
+}
+
+impl Show for Error {
+    fn show(e: Error, mut out: str) { out.push(e.message) }
+}
+
+/// A failure of `op` on `key`, with Go's wording.
+pub fn Error.new(op: str, key: str, kind: Kind) -> Error { Error.because(op, key, kind, kind.text()) }
+
+/// `Error.new` with its own explanation.
+pub fn Error.because(op: str, key: str, kind: Kind, why: str) -> Error {
+    Error { kind, message: "store: $op $key: $why" }
+}
+
+/// One key whose deletion was not confirmed.
+@derive(Eq)
+pub struct DeleteFailure {
+    pub key: str
+    pub error: Error
+    /// No request was sent for this key. Otherwise it may be gone.
+    pub unattempted: bool
+}
+
+/// Every key that failed or wasn't tried, in the order given. Missing objects count as deleted.
+@derive(Eq)
+pub struct DeleteError { pub failures: Vec<DeleteFailure> }
+
+impl Show for DeleteError {
+    fn show(e: DeleteError, mut out: str) {
+        out.push("store: delete-many: ${e.failures.len()} keys not confirmed deleted")
+        if e.failures.len() > 0 { out.push("; ${e.failures[0].key}: ${e.failures[0].error.message}") }
+    }
+}
+
+/// The same failure for every key.
+pub fn DeleteError.all(keys: [str], error: Error, unattempted: bool) -> DeleteError {
+    let failures: Vec<DeleteFailure> = []
+    for key in keys { failures.push(DeleteFailure { key: key.clone(), error: error.clone(), unattempted }) }
+    DeleteError { failures }
+}
+
+/// How to run one request. Go carries these in its context.
+@derive(Eq)
+pub struct Options {
+    /// Skip `Backend.Paced` and `Backend.Gated`: for lease heartbeats and log commits.
+    pub urgent: bool = false
+    /// The KMS key a write is encrypted with. Empty uses the bucket's own policy.
+    pub kms_key: str = ""
+}
+
+@derive(Eq)
+pub struct Object {
+    pub data: Vec<u8>
+    /// Opaque. Pass it to `put_if_match` and `get_if_changed`.
+    pub etag: str
+}
+
+@derive(Eq)
+pub struct ObjectMeta {
+    pub key: str
+    pub size: u64
+    pub modified: std.time.Timestamp
+}
+
+/// `next` is the last item when more remain, otherwise empty. Pass it as `after` for the next page.
+@derive(Eq)
+pub struct Page<T> {
+    pub items: Vec<T>
+    pub next: str
+}
+
+/// The contract every store meets. Call the functions in `objstore` instead, which check their arguments.
+///
+/// Each failure names the operation and the key. A condition that doesn't hold is `false`, not a failure.
+/// Listing is in byte order, and `after` need not be a key.
+pub shareable service Backend {
+    fn put(key: str, data: [u8], options: Options) fails { Error }
+    fn put_if_absent(key: str, data: [u8], options: Options) -> bool fails { Error }
+    fn put_if_match(key: str, data: [u8], etag: str, options: Options) -> bool fails { Error }
+    fn get(key: str, options: Options) -> Vec<u8> fails { Error }
+    fn get_range(key: str, offset: u64, length: u64, options: Options) -> Vec<u8> fails { Error }
+    fn get_with_etag(key: str, options: Options) -> Object fails { Error }
+    /// `.None` if the object still has this ETag. An empty `etag` always reads.
+    fn get_if_changed(key: str, etag: str, options: Options) -> Option<Object> fails { Error }
+    fn list_page(prefix: str, after: str, limit: u64, options: Options) -> Page<str> fails { Error }
+    fn list_prefixes_page(prefix: str, after: str, limit: u64, options: Options) -> Page<str> fails { Error }
+    fn delete(key: str, options: Options) fails { Error }
+    fn delete_many(keys: [str], options: Options) fails { DeleteError }
+    fn ensure_bucket() fails { Error }
+    fn drop_bucket() fails { Error }
+    /// Optional.
+    fn list_meta_page(prefix: str, after: str, limit: u64, options: Options) -> Page<ObjectMeta> fails { Error } {
+        fail Error.new("list-meta-page", prefix, .Unsupported)
+    }
+    /// Optional, for a store whose server pages by its own cursor. Every key under `prefix` once, in any order.
+    fn list(prefix: str, options: Options) -> Vec<str> fails { Error } { fail Error.new("list", prefix, .Unsupported) }
+    /// Optional, as `list`.
+    fn list_prefixes(prefix: str, options: Options) -> Vec<str> fails { Error } {
+        fail Error.new("list-prefixes", prefix, .Unsupported)
+    }
+    /// Optional, as `list`.
+    fn list_meta(prefix: str, options: Options) -> Vec<ObjectMeta> fails { Error } {
+        fail Error.new("list-meta", prefix, .Unsupported)
+    }
+    /// Whether writes use `Options.kms_key`.
+    fn supports_kms() -> bool { false }
+}
+
+/// Writes `key`, replacing any object there.
+pub fn put(key: str, data: [u8], options: Options = Options {}) needs { Backend } fails { Error } {
+    Backend.put(key, data, options)?
+}
+
+/// Writes `key` only if it doesn't exist, and returns whether it did.
+pub fn put_if_absent(key: str, data: [u8], options: Options = Options {}) -> bool needs { Backend } fails { Error } {
+    Backend.put_if_absent(key, data, options)?
+}
+
+/// Replaces `key` only if its ETag is still `etag`, and returns whether it did.
+pub fn put_if_match(key: str, data: [u8], etag: str, options: Options = Options {}) -> bool
+    needs { Backend } fails { Error } {
+    Backend.put_if_match(key, data, etag, options)?
+}
+
+pub fn get(key: str, options: Options = Options {}) -> Vec<u8> needs { Backend } fails { Error } {
+    Backend.get(key, options)?
+}
+
+/// Reads exactly `length` bytes from `offset`. Fails if the object doesn't have them all.
+pub fn get_range(key: str, offset: u64, length: u64, options: Options = Options {}) -> Vec<u8>
+    needs { Backend } fails { Error } {
+    if length == 0 || length > MAX_OFFSET || offset > MAX_OFFSET - length { fail Error.new("get-range", key, .Range) }
+    Backend.get_range(key, offset, length, options)?
+}
+
+pub fn get_with_etag(key: str, options: Options = Options {}) -> Object needs { Backend } fails { Error } {
+    Backend.get_with_etag(key, options)?
+}
+
+/// Reads `key` unless its ETag is still `etag`, which gives `.None`. An empty `etag` always reads.
+pub fn get_if_changed(key: str, etag: str, options: Options = Options {}) -> Option<Object>
+    needs { Backend } fails { Error } {
+    Backend.get_if_changed(key, etag, options)?
+}
+
+/// Removes `key`. A missing key is fine.
+pub fn delete(key: str, options: Options = Options {}) needs { Backend } fails { Error } {
+    Backend.delete(key, options)?
+}
+
+/// Removes `keys`. Missing keys are fine.
+pub fn delete_many(keys: [str], options: Options = Options {}) needs { Backend } fails { DeleteError } {
+    if keys.len() > 0 { Backend.delete_many(keys, options)? }
+}
+
+priv fn check_limit(op: str, prefix: str, limit: u64) fails { Error } {
+    if limit < 1 || limit > MAX_LIST_PAGE {
+        fail Error.because(op, prefix, .Other, "limit must be between 1 and $MAX_LIST_PAGE")
+    }
+}
+
+/// Up to `limit` keys under `prefix` that sort after `after`.
+pub fn list_page(prefix: str, after: str, limit: u64, options: Options = Options {}) -> Page<str>
+    needs { Backend } fails { Error } {
+    check_limit("list-page", prefix, limit)?
+    Backend.list_page(prefix, after, limit, options)?
+}
+
+/// `list_page` with each object's size and modification time.
+pub fn list_meta_page(prefix: str, after: str, limit: u64, options: Options = Options {}) -> Page<ObjectMeta>
+    needs { Backend } fails { Error } {
+    check_limit("list-meta-page", prefix, limit)?
+    Backend.list_meta_page(prefix, after, limit, options)?
+}
+
+/// Up to `limit` child prefixes of `prefix`, each ending in `/`, that sort after `after`.
+pub fn list_prefixes_page(prefix: str, after: str, limit: u64, options: Options = Options {}) -> Page<str>
+    needs { Backend } fails { Error } {
+    check_limit("list-prefixes-page", prefix, limit)?
+    Backend.list_prefixes_page(prefix, after, limit, options)?
+}
+
+/// Every key under `prefix`, sorted. It holds the whole listing in memory.
+pub fn list(prefix: str, options: Options = Options {}) -> Vec<str> needs { Backend } fails { Error } {
+    match (try Backend.list(prefix, options)) {
+        .Ok(found) => {
+            found.sort()
+            return found
+        }
+        .Err(e) => if e.kind != .Unsupported { fail e }
+    }
+    let all: Vec<str> = []
+    let after = ""
+    loop {
+        let page = Backend.list_page(prefix, after, MAX_LIST_PAGE, options)?
+        for key in page.items { all.push(key.clone()) }
+        if page.next.is_empty() { return all }
+        after = page.next.clone()
+    }
+}
+
+/// `list` with each object's size and modification time.
+pub fn list_meta(prefix: str, options: Options = Options {}) -> Vec<ObjectMeta> needs { Backend } fails { Error } {
+    match (try Backend.list_meta(prefix, options)) {
+        .Ok(found) => {
+            found.sort_by { a, b => a.key.cmp(b.key) }
+            return found
+        }
+        .Err(e) => if e.kind != .Unsupported { fail e }
+    }
+    let all: Vec<ObjectMeta> = []
+    let after = ""
+    loop {
+        let page = Backend.list_meta_page(prefix, after, MAX_LIST_PAGE, options)?
+        for item in page.items { all.push(item.clone()) }
+        if page.next.is_empty() { return all }
+        after = page.next.clone()
+    }
+}
+
+/// Every child prefix of `prefix`, sorted: S3's common prefixes with the delimiter `/`.
+pub fn list_prefixes(prefix: str, options: Options = Options {}) -> Vec<str> needs { Backend } fails { Error } {
+    match (try Backend.list_prefixes(prefix, options)) {
+        .Ok(found) => {
+            found.sort()
+            return found
+        }
+        .Err(e) => if e.kind != .Unsupported { fail e }
+    }
+    let all: Vec<str> = []
+    let after = ""
+    loop {
+        let page = Backend.list_prefixes_page(prefix, after, MAX_LIST_PAGE, options)?
+        for name in page.items { all.push(name.clone()) }
+        if page.next.is_empty() { return all }
+        after = page.next.clone()
+    }
+}
+
+/// Creates the bucket if it is missing.
+pub fn ensure_bucket() needs { Backend } fails { Error } { Backend.ensure_bucket()? }
+
+/// Deletes the bucket and everything in it. A missing bucket is fine.
+pub fn drop_bucket() needs { Backend } fails { Error } { Backend.drop_bucket()? }
+
+/// Fails unless the store honours `put_if_absent`. One that ignores the condition would let two writers both
+/// win. Call it once before writing.
+pub fn check_conditional_writes() needs { Backend, std.sys.Random } fails { Error } {
+    let id = std.sys.Random.bytes(16) catch { _ => fail Error.because("check-conditional-writes", "", .Other, "no random bytes") }
+    let key = "_probe/ifnonematch/${std.enc.hex_str(id)}"
+    let first = put_if_absent(key, std.bytes.of_str("1"))?
+    let second = try put_if_absent(key, std.bytes.of_str("2"))
+    if first { delete(key)? }
+    if !first || second? {
+        fail Error.because("check-conditional-writes", key, .Other, "store does not honour conditional writes (If-None-Match)")
+    }
+}
+
+/// Lets at most `limit` writes and deletes run at once, except urgent ones. Go's default is 16.
+pub layer Backend.Gated(limit: u64): Backend needs { Backend } {
+    let slots: std.sync.Semaphore = std.sync.Semaphore.new(limit)
+    fn put(key: str, data: [u8], options: Options) fails { Error } {
+        let held = enter(slots, "put", key, options)?
+        defer slots.release(held)
+        Backend.put(key, data, options)?
+    }
+    fn put_if_absent(key: str, data: [u8], options: Options) -> bool fails { Error } {
+        let held = enter(slots, "put-if-absent", key, options)?
+        defer slots.release(held)
+        Backend.put_if_absent(key, data, options)?
+    }
+    fn put_if_match(key: str, data: [u8], etag: str, options: Options) -> bool fails { Error } {
+        let held = enter(slots, "put-if-match", key, options)?
+        defer slots.release(held)
+        Backend.put_if_match(key, data, etag, options)?
+    }
+    fn delete(key: str, options: Options) fails { Error } {
+        let held = enter(slots, "delete", key, options)?
+        defer slots.release(held)
+        Backend.delete(key, options)?
+    }
+    fn delete_many(keys: [str], options: Options) fails { DeleteError } {
+        let held = try { enter(slots, "delete-many", "", options)? } catch { e => fail DeleteError.all(keys, e, true) }
+        defer slots.release(held)
+        Backend.delete_many(keys, options)?
+    }
+    ..
+}
+
+/// Takes a slot and returns how many to give back: none for an urgent request.
+priv fn enter(slots: std.sync.Semaphore, op: str, key: str, options: Options) -> u64 fails { Error } {
+    if options.urgent { return 0 }
+    // Cancelling doesn't wake a waiting semaphore, so look up now and then.
+    while !slots.acquire_timeout(1, std.time.millis(5)) {
+        if std.tasks.scope_cancelled() { fail Error.new(op, key, .Cancelled) }
+    }
+    1
+}
+
+/// Waits before attempt `attempt + 1` of a request, for backends that retry: a random part of `2^attempt` seconds,
+/// at most `max`. Fails if the caller's task scope is cancelled meanwhile.
+pub fn backoff(op: str, key: str, attempt: u64, max: std.time.Duration) needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let cap = std.num.min(1_000_000_000 << std.num.min(attempt, 10), std.num.max(max.ns, 0).to_u64())
+    let word = std.sys.Random.bytes(8) catch { _ => fail Error.because(op, key, .Other, "no random bytes") }
+    let left = if cap == 0 { 0 } else { std.bytes.load_u64_le(word, 0) % cap }
+    // Cancelling doesn't wake a sleeping clock, so look up now and then.
+    while left > 0 {
+        if std.tasks.scope_cancelled() { fail Error.new(op, key, .Cancelled) }
+        let nap = std.num.min(left, 5_000_000)
+        std.sys.Clock.sleep(std.time.nanos(nap))
+        left -= nap
+    }
+    if std.tasks.scope_cancelled() { fail Error.new(op, key, .Cancelled) }
+}

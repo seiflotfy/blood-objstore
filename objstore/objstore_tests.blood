@@ -1,0 +1,83 @@
+// Partly ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace objstore.core_tests
+
+test "a write limit changes nothing else" {
+    provide { std.sys.Clock.Test, objstore.Backend.Memory, objstore.Backend.Gated(16) } {
+        // Modification times start at the epoch, which the checks take for missing.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        objstore.conformance.all()?
+    }
+}
+
+/// Notes each `put` as `held/KEY`, then holds it until `open` exists.
+layer objstore.Backend.Held: objstore.Backend needs { objstore.Backend, std.sys.Clock } {
+    fn put(key: str, data: [u8], options: objstore.Options) fails { objstore.Error } {
+        let _ = objstore.Backend.put_if_absent("held/$key", [], options)?
+        while (try objstore.Backend.get("open", options)).is_err() { std.sys.Clock.sleep(std.time.millis(1)) }
+        objstore.Backend.put(key, data, options)?
+    }
+    ..
+}
+
+test "the limit bounds writes but not urgent ones" {
+    let urgent = objstore.Options { urgent: true }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, objstore.Backend.Memory } {
+        provide { objstore.Backend.Held } {
+            provide { objstore.Backend.Gated(2) } {
+                scope {
+                    let writes = fork { std.tasks.for_n_unordered(5, 5) { i => let _ = try objstore.put("k$i", [1]) } }
+                    while (objstore.list("held/") ?? []).len() < 2 { std.sys.Clock.sleep(std.time.millis(1)) }
+                    // Time for a third to get through, if the limit is too loose.
+                    std.sys.Clock.sleep(std.time.millis(50))
+                    let held = (objstore.list("held/") ?? []).len()
+                    let opened = objstore.put_if_absent("open", [], urgent) ?? false
+                    writes.join_ok()
+                    assert held == 2 && opened
+                }
+                assert objstore.list("k")?.len() == 5
+            }
+        }
+    }
+}
+
+/// Ignores the condition, as a store without If-None-Match does.
+layer objstore.Backend.Careless: objstore.Backend needs { objstore.Backend } {
+    fn put_if_absent(key: str, data: [u8], options: objstore.Options) -> bool fails { objstore.Error } {
+        objstore.Backend.put(key, data, options)?
+        true
+    }
+    ..
+}
+
+test "check_conditional_writes catches a store that ignores the condition" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, objstore.Backend.Memory } {
+        objstore.check_conditional_writes()?
+        assert objstore.list("_probe/")?.is_empty()
+        provide { objstore.Backend.Careless } {
+            assert (try objstore.check_conditional_writes()).err() is .Some(e)
+                && e.message.contains("does not honour conditional writes")
+        }
+    }
+}
+
+test "one writer wins a contested key" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, objstore.Backend.Memory } {
+        let wins = std.tasks.for_n_bounded(16, 16) { i => objstore.put_if_absent("k", [i.to_u8()]) ?? false }
+        assert wins.filter { w => w }.len() == 1
+        let etag = objstore.get_with_etag("k")?.etag
+        let swaps = std.tasks.for_n_bounded(16, 16) { i => objstore.put_if_match("k", [100 + i.to_u8()], etag) ?? false }
+        assert swaps.filter { w => w }.len() == 1
+    }
+}
+
+test "a cancelled scope reaches the backend" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, objstore.Backend.Memory } {
+        let (written, deleted) = scope {
+            std.tasks.scope_token().cancel()
+            (try objstore.put("k", [1]), try objstore.delete_many(["a", "b"]))
+        }
+        assert written.err() is .Some(e) && e.kind == .Cancelled
+        assert deleted.err() is .Some(e) && e.failures.len() == 2 && e.failures[0].unattempted
+        assert (try objstore.get("k")).is_err()
+    }
+}

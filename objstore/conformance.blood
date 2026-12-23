@@ -1,0 +1,220 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+
+/// What every `Backend` must do. Run `conformance.all` in a test of your own backend, on an empty bucket.
+namespace objstore.conformance
+
+priv fn text(data: [u8]) -> str { std.text.from_utf8_slice(data) ?? "(not text)" }
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn missing<T>(r: Result<T, objstore.Error>) -> bool { r is .Err(e) && e.kind == .NotFound }
+
+/// Every check. The bucket exists again afterwards, but is empty, unless the backend can't drop it. Such a backend
+/// also skips the check on a missing bucket.
+///
+/// MinIO creates a missing key on `put_if_match`, which is wrong. Pass `false` to leave that check out.
+pub fn all(missing_cas: bool = true) needs { objstore.Backend } fails { objstore.Error, objstore.DeleteError } {
+    conditional_read()?
+    etag_interchangeable()?
+    range()?
+    put_get_list_delete()?
+    escaped_keys()?
+    objstore.ensure_bucket()?
+    objstore.ensure_bucket()?
+    list_prefixes()?
+    paged_lists()?
+    many_keys()?
+    errors_name_op_and_key()
+    put_if_absent()?
+    etag_cas()?
+    if missing_cas { etag_cas_missing()? }
+    delete_many()?
+    missing_bucket()?
+}
+
+fn conditional_read() needs { objstore.Backend } fails { objstore.Error } {
+    let key = "conditional-read/obj"
+    objstore.put(key, bytes("first"))?
+    let first = objstore.get_if_changed(key, "")?
+    assert first is .Some(o) && text(o.data) == "first" && !o.etag.is_empty()
+    let etag = objstore.get_with_etag(key)?.etag
+    assert objstore.get_if_changed(key, etag)?.is_none()
+    objstore.put(key, bytes("second"))?
+    let second = objstore.get_if_changed(key, etag)?
+    assert second is .Some(o) && text(o.data) == "second" && !o.etag.is_empty() && o.etag != etag
+    let current = objstore.get_with_etag(key)?.etag
+    objstore.delete(key)?
+    assert missing(try objstore.get_if_changed(key, current))
+    objstore.put(key, [])?
+    let empty = objstore.get_if_changed(key, "")?
+    assert empty is .Some(o) && o.data.is_empty() && !o.etag.is_empty()
+}
+
+fn etag_interchangeable() needs { objstore.Backend } fails { objstore.Error } {
+    let key = "etag-interchange/obj"
+    objstore.put(key, bytes("v1"))?
+    let a = objstore.get_with_etag(key)?.etag
+    assert objstore.get_if_changed(key, a)?.is_none()
+    assert objstore.get_if_changed(key, "")? is .Some(o) && o.etag == a
+    assert objstore.put_if_match(key, bytes("v2"), a)?
+}
+
+fn range() needs { objstore.Backend } fails { objstore.Error } {
+    let body = "0123456789"
+    objstore.put("range/obj", bytes(body))?
+    for (offset, length) in [(0u64, 1u64), (3, 4), (9, 1), (0, 10)] {
+        assert text(objstore.get_range("range/obj", offset, length)?) == body[offset..offset + length]
+    }
+    for (offset, length) in [(0u64, 0u64), (10, 1), (9, 2), (9_223_372_036_854_775_807, 1), (std.u64.MAX, 1), (1, std.u64.MAX)] {
+        assert (try objstore.get_range("range/obj", offset, length)).err() is .Some(e) && e.kind == .Range
+    }
+    assert missing(try objstore.get_range("range/missing", 0, 1))
+}
+
+fn put_get_list_delete() needs { objstore.Backend } fails { objstore.Error } {
+    objstore.put("pgld/2", bytes("two"))?
+    objstore.put("pgld/1", bytes("one"))?
+    assert text(objstore.get("pgld/1")?) == "one"
+    assert missing(try objstore.get("pgld/missing"))
+    assert objstore.list("pgld/")? == ["pgld/1", "pgld/2"]
+    objstore.delete("pgld/1")?
+    assert missing(try objstore.get("pgld/1"))
+    // Deletes are retried, so a second one is fine.
+    objstore.delete("pgld/1")?
+}
+
+/// Keys a URL must escape: a space, a plus, a literal escape sequence and a letter outside ASCII.
+fn escaped_keys() needs { objstore.Backend } fails { objstore.Error } {
+    let keys = ["esc/%2F", "esc/a b", "esc/a+b", "esc/ü"]
+    for key in keys { objstore.put(key, bytes(key))? }
+    for key in keys { assert text(objstore.get(key)?) == key }
+    assert objstore.list("esc/")? == keys
+    for key in keys {
+        objstore.delete(key)?
+        assert missing(try objstore.get(key))
+    }
+    assert objstore.list("esc/")?.is_empty()
+}
+
+fn list_prefixes() needs { objstore.Backend } fails { objstore.Error } {
+    for key in ["lp/one/meta", "lp/one/wal/0001", "lp/two/meta", "lp/loose"] { objstore.put(key, bytes("x"))? }
+    assert objstore.list_prefixes("lp/")? == ["lp/one/", "lp/two/"]
+    // No store has empty directories.
+    objstore.delete("lp/two/meta")?
+    assert objstore.list_prefixes("lp/")? == ["lp/one/"]
+}
+
+fn paged_lists() needs { objstore.Backend } fails { objstore.Error } {
+    let keys = ["page/0", "page/a/1", "page/a/2", "page/b/1", "page/c/1", "page/z"]
+    for key in keys { objstore.put(key, bytes("x"))? }
+    let seen: Vec<str> = []
+    let after = ""
+    loop {
+        let page = objstore.list_page("page/", after, 2)?
+        assert page.items.len() <= 2
+        for key in page.items { seen.push(key.clone()) }
+        if page.next.is_empty() { break }
+        assert page.next > after
+        after = page.next.clone()
+    }
+    assert seen == keys
+    // `after` need not be a key.
+    for (from, want) in [("page/", 0u64), ("page/a/15", 2), ("page/b", 3), ("page/y", 5), ("page/zz", 6)] {
+        let page = objstore.list_page("page/", from, objstore.MAX_LIST_PAGE)?
+        assert page.items == keys[want..].to_vec() && page.next.is_empty()
+    }
+    for limit in [1u64, 2, objstore.MAX_LIST_PAGE] {
+        let prefixes: Vec<str> = []
+        let from = ""
+        loop {
+            let page = objstore.list_prefixes_page("page/", from, limit)?
+            assert page.items.len() <= limit
+            for name in page.items { prefixes.push(name.clone()) }
+            if page.next.is_empty() { break }
+            assert page.next > from
+            from = page.next.clone()
+        }
+        assert prefixes == ["page/a/", "page/b/", "page/c/"]
+    }
+    for limit in [0u64, objstore.MAX_LIST_PAGE + 1] {
+        assert (try objstore.list_page("page/", "", limit)).is_err()
+        assert (try objstore.list_meta_page("page/", "", limit)).is_err()
+        assert (try objstore.list_prefixes_page("page/", "", limit)).is_err()
+    }
+}
+
+/// Listings longer than one page of 1,000.
+fn many_keys() needs { objstore.Backend } fails { objstore.Error } {
+    let keys: Vec<str> = []
+    let prefixes: Vec<str> = []
+    for i in 0..objstore.MAX_LIST_PAGE + 100 {
+        // 10,000 more keeps the numbers the same width, and so in order.
+        prefixes.push("many/${10_000 + i}/")
+        keys.push("many/${10_000 + i}/x")
+        objstore.put(keys[i], bytes("x"))?
+    }
+    assert objstore.list("many/")? == keys
+    assert objstore.list_prefixes("many/")? == prefixes
+    let metas = try { objstore.list_meta("many/")? } catch { e => if e.kind == .Unsupported { return } else { fail e } }
+    assert metas.len() == keys.len()
+    for i in 0..keys.len() { assert metas[i].key == keys[i] && metas[i].size == 1 && metas[i].modified.ns > 0 }
+}
+
+fn errors_name_op_and_key() needs { objstore.Backend } {
+    assert (try objstore.get("errors/no/such/key")).err() is .Some(e)
+        && e.kind == .NotFound && e.message.contains("store: get ") && e.message.contains("errors/no/such/key")
+    assert (try objstore.get_with_etag("errors/no/such/key")).err() is .Some(e)
+        && e.kind == .NotFound && e.message.contains("errors/no/such/key")
+}
+
+fn put_if_absent() needs { objstore.Backend } fails { objstore.Error } {
+    assert objstore.put_if_absent("put-if-absent/1", bytes("first"))?
+    assert !objstore.put_if_absent("put-if-absent/1", bytes("second"))?
+    assert text(objstore.get("put-if-absent/1")?) == "first"
+}
+
+fn etag_cas() needs { objstore.Backend } fails { objstore.Error } {
+    objstore.put("etag-cas/m", bytes("v1"))?
+    let old = objstore.get_with_etag("etag-cas/m")?
+    assert text(old.data) == "v1" && !old.etag.is_empty()
+    assert objstore.put_if_match("etag-cas/m", bytes("v2"), old.etag)?
+    assert !objstore.put_if_match("etag-cas/m", bytes("v3"), old.etag)?
+    let now = objstore.get_with_etag("etag-cas/m")?
+    assert text(now.data) == "v2" && now.etag != old.etag
+}
+
+fn etag_cas_missing() needs { objstore.Backend } fails { objstore.Error } {
+    objstore.put("etag-cas-missing/m", bytes("v1"))?
+    let etag = objstore.get_with_etag("etag-cas-missing/m")?.etag
+    let won = try objstore.put_if_match("etag-cas-missing/absent", bytes("x"), etag)
+    assert won is .Ok(false) || missing(won)
+    assert missing(try objstore.get("etag-cas-missing/absent"))
+}
+
+fn delete_many() needs { objstore.Backend } fails { objstore.Error, objstore.DeleteError } {
+    objstore.put("delete-many/a", bytes("1"))?
+    objstore.put("delete-many/b", bytes("2"))?
+    objstore.delete_many(["delete-many/a", "delete-many/b", "delete-many/ghost"])?
+    assert missing(try objstore.get("delete-many/a"))
+    assert missing(try objstore.get("delete-many/b"))
+    objstore.delete_many([])?
+}
+
+fn missing_bucket() needs { objstore.Backend } fails { objstore.Error } {
+    objstore.drop_bucket() catch { e => if e.kind == .Unsupported { return } else { fail e } }
+    objstore.drop_bucket()?
+    assert missing(try objstore.get("missing/obj"))
+    assert missing(try objstore.get_with_etag("missing/obj"))
+    assert missing(try objstore.get_if_changed("missing/obj", ""))
+    assert missing(try objstore.get_range("missing/obj", 0, 1))
+    assert missing(try objstore.list_page("missing/", "", 10))
+    assert missing(try objstore.list_prefixes_page("missing/", "", 10))
+    assert missing(try objstore.put("missing/obj", bytes("v")))
+    assert missing(try objstore.put_if_absent("missing/obj", bytes("v")))
+    assert missing(try objstore.put_if_match("missing/obj", bytes("v"), "1"))
+    assert missing(try objstore.delete("missing/obj"))
+    let failed = (try objstore.delete_many(["missing/a", "missing/b"])).err()
+    assert failed is .Some(e) && e.failures.len() == 2 && e.failures[0].error.kind == .NotFound
+    objstore.ensure_bucket()?
+    assert objstore.list("")?.is_empty()
+}
