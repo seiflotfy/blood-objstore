@@ -1,0 +1,688 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+
+/// S3 for `objstore`: AWS S3 and the services that speak its API, such as Cloudflare R2, MinIO and Ceph.
+namespace s3
+
+/// The most keys one DeleteObjects request may carry.
+const DELETE_BATCH: u64 = 1000
+
+/// How Go's SDK reports an empty key.
+const NO_KEY: str = "serialization failed: serialization failed: input member Key must not be empty"
+
+const XMLNS: str = "http://s3.amazonaws.com/doc/2006-03-01/"
+
+/// Which bucket, where it is, and the keys to sign requests with.
+pub struct Config {
+    pub bucket: str
+    /// The URL of an S3-compatible service, such as `https://ACCOUNT.r2.cloudflarestorage.com`. Empty means AWS.
+    pub endpoint: str = ""
+    /// `auto` for R2.
+    pub aws_region: str = "us-east-1"
+    pub access_key: str
+    pub secret_key: str
+    /// For temporary credentials. They aren't renewed, so provide a new layer before they expire.
+    pub session_token: str = ""
+    /// Send `If-Match` values in quotes, as R2's local S3 endpoint needs. Ceph needs them bare.
+    pub quote_etags: bool = false
+    /// When not empty, the only endpoints to accept, each as `scheme://host`.
+    pub allowed_endpoints: Vec<str> = []
+    /// Server-side encryption: empty, `AES256` or `aws:kms`.
+    pub sse: str = ""
+    /// The key for `aws:kms`.
+    pub kms_key: str = ""
+    /// The limit for each attempt at a request.
+    pub timeout_ms: u64 = 60_000
+    /// How often to send a request in all. A conditional write is always sent once.
+    pub attempts: u64 = 3
+    pub max_backoff: std.time.Duration = std.time.seconds(20)
+}
+
+/// Reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` and `AWS_ENDPOINT_URL_S3`.
+/// Go's SDK also looks in AWS's config files and asks the instance for a role. This doesn't.
+pub fn Config.from_env(bucket: str) -> Config needs { std.sys.Env } fails { objstore.Error } {
+    let access_key = std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? ""
+    let secret_key = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? ""
+    if access_key.is_empty() || secret_key.is_empty() {
+        fail bad_config("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set")
+    }
+    Config {
+        bucket: bucket.clone(), access_key, secret_key,
+        session_token: std.sys.Env.var("AWS_SESSION_TOKEN") ?? "",
+        aws_region: std.sys.Env.var("AWS_REGION") ?? "us-east-1",
+        endpoint: std.sys.Env.var("AWS_ENDPOINT_URL_S3") ?? "",
+    }
+}
+
+fn bad_config(why: str) -> objstore.Error { objstore.Error { kind: .Other, message: "store: $why" } }
+
+/// The bucket that `config` names, as an `objstore.Backend`. Fails if `config` makes no sense.
+///
+/// Requests go through the `http.Client` you provide, which decides whether plain `http://` and private addresses are
+/// allowed and how many connections stay open.
+pub layer Bucket(move config: Config): objstore.Backend
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { objstore.Error } {
+    let target: Target = Config.target(config)?
+    fn put(key: str, data: [u8], options: objstore.Options) fails { objstore.Error } {
+        let headers = encryption(config, options)
+        let request = Request { operation: "PutObject", method: .Put, key: key.clone(), headers, body: data.to_vec() }
+        let _ = send(config, target, request) catch { f => fail f.error("put", key) }
+    }
+    fn put_if_absent(key: str, data: [u8], options: objstore.Options) -> bool fails { objstore.Error } {
+        put_conditional(config, target, "put-if-absent", key, data, ("if-none-match", "*"), options)?
+    }
+    fn put_if_match(key: str, data: [u8], etag: str, options: objstore.Options) -> bool fails { objstore.Error } {
+        let bare = etag.clone()
+        while bare.starts_with("\"") { bare = bare[1..].clone() }
+        while bare.ends_with("\"") { bare = bare[..bare.len() - 1].clone() }
+        // Ceph compares the header with the bare value, and AWS accepts either.
+        let sent = if config.quote_etags { "\"$bare\"" } else { bare }
+        put_conditional(config, target, "put-if-match", key, data, ("if-match", sent), options)?
+    }
+    fn get(key: str, options: objstore.Options) -> Vec<u8> fails { objstore.Error } {
+        let answer = read(config, target, key, [], .None) catch { f => fail f.error("get", key) }
+        answer.body
+    }
+    fn get_range(key: str, offset: u64, length: u64, options: objstore.Options) -> Vec<u8> fails { objstore.Error } {
+        let answer = read(config, target, key, [], .Some((offset, length))) catch { f => fail f.error("get-range", key) }
+        answer.body
+    }
+    fn get_with_etag(key: str, options: objstore.Options) -> objstore.Object fails { objstore.Error } {
+        let answer = read(config, target, key, [], .None) catch { f => fail f.error("get-with-etag", key) }
+        objstore.Object { etag: answer.header("ETag") ?? "", data: answer.body }
+    }
+    fn get_if_changed(key: str, etag: str, options: objstore.Options) -> Option<objstore.Object> fails { objstore.Error } {
+        let headers: Vec<(str, str)> = if etag.is_empty() { [] } else { [("if-none-match", etag.clone())] }
+        let answer = read(config, target, key, headers, .None) catch {
+            f => if f.status == 304 && !etag.is_empty() { return .None } else { fail f.error("get-if-changed", key) }
+        }
+        .Some(objstore.Object { etag: answer.header("ETag") ?? "", data: answer.body })
+    }
+    fn list_page(prefix: str, after: str, limit: u64, options: objstore.Options) -> objstore.Page<str> fails { objstore.Error } {
+        let page = search(config, target, Search { prefix: prefix.clone(), after: after.clone(), limit }) catch {
+            f => fail f.error("list-page", prefix)
+        }
+        let items = [o.key.clone() for o in page.objects]
+        let next = if page.truncated && items.len() > 0 { items[items.len() - 1].clone() } else { "" }
+        objstore.Page { items, next }
+    }
+    fn list_meta_page(prefix: str, after: str, limit: u64, options: objstore.Options) -> objstore.Page<objstore.ObjectMeta>
+        fails { objstore.Error } {
+        let page = search(config, target, Search { prefix: prefix.clone(), after: after.clone(), limit }) catch {
+            f => fail f.error("list-meta-page", prefix)
+        }
+        let items = page.objects.clone()
+        let next = if page.truncated && items.len() > 0 { items[items.len() - 1].key.clone() } else { "" }
+        objstore.Page { items, next }
+    }
+    fn list_prefixes_page(prefix: str, after: str, limit: u64, options: objstore.Options) -> objstore.Page<str>
+        fails { objstore.Error } {
+        let token = ""
+        loop {
+            let s = Search { prefix: prefix.clone(), after: after.clone(), token: token.clone(), delimiter: "/", limit }
+            let page = search(config, target, s) catch { f => fail f.error("list-prefixes-page", prefix) }
+            // The limit also counts objects beside the prefixes, so a page without any prefix isn't the end.
+            if page.prefixes.is_empty() && page.truncated && !page.token.is_empty() {
+                token = page.token.clone()
+                continue
+            }
+            let items = page.prefixes.clone()
+            let next = if page.truncated && items.len() > 0 { items[items.len() - 1].clone() } else { "" }
+            return objstore.Page { items, next }
+        }
+    }
+    fn list(prefix: str, options: objstore.Options) -> Vec<str> fails { objstore.Error } {
+        let all = search_all(config, target, prefix, "") catch { f => fail f.error("list", prefix) }
+        [o.key.clone() for o in all.objects]
+    }
+    fn list_meta(prefix: str, options: objstore.Options) -> Vec<objstore.ObjectMeta> fails { objstore.Error } {
+        let all = search_all(config, target, prefix, "") catch { f => fail f.error("list-meta", prefix) }
+        all.objects
+    }
+    fn list_prefixes(prefix: str, options: objstore.Options) -> Vec<str> fails { objstore.Error } {
+        let all = search_all(config, target, prefix, "/") catch { f => fail f.error("list-prefixes", prefix) }
+        all.prefixes
+    }
+    fn delete(key: str, options: objstore.Options) fails { objstore.Error } {
+        delete_one(config, target, "delete", key)?
+    }
+    fn delete_many(keys: [str], options: objstore.Options) fails { objstore.DeleteError } {
+        delete_all(config, target, keys)?
+    }
+    fn ensure_bucket() fails { objstore.Error } {
+        // Look first, since an existing bucket needs no permission to create one.
+        let head = try send(config, target, Request { operation: "HeadBucket", method: .Head })
+        let .Err(missing) = head else { return }
+        if missing.code != "NotFound" && missing.code != "NoSuchBucket" { fail missing.error("head-bucket", config.bucket) }
+        let body: Vec<u8> = []
+        if config.endpoint.is_empty() && config.aws_region != "us-east-1" {
+            body = std.bytes.of_str("<CreateBucketConfiguration xmlns=\"$XMLNS\"><LocationConstraint>${config.aws_region}</LocationConstraint></CreateBucketConfiguration>")
+        }
+        let _ = send(config, target, Request { operation: "CreateBucket", method: .Put, body }) catch {
+            f => if f.code == "BucketAlreadyOwnedByYou" || f.code == "BucketAlreadyExists" { return } else {
+                fail f.error("create-bucket", config.bucket)
+            }
+        }
+    }
+    fn drop_bucket() fails { objstore.Error } {
+        loop {
+            let page = search(config, target, Search { prefix: "", limit: objstore.MAX_LIST_PAGE }) catch {
+                f => {
+                    if f.code == "NoSuchBucket" { return }
+                    let inner = f.error("list-page", "")
+                    fail Failure { status: f.status, code: f.code.clone(), kind: inner.kind, text: inner.message.clone() }
+                        .error("drop-bucket", config.bucket)
+                }
+            }
+            if page.objects.is_empty() { break }
+            let keys = [o.key.clone() for o in page.objects]
+            delete_all(config, target, keys) catch {
+                e => {
+                    let kind = e.failures[0].error.kind
+                    let denied = if kind == .AccessDenied { "${kind.text()}: " } else { "" }
+                    fail objstore.Error.because("drop-bucket", config.bucket, kind, "$denied$e")
+                }
+            }
+        }
+        let _ = send(config, target, Request { operation: "DeleteBucket", method: .Delete }) catch {
+            f => if f.code == "NoSuchBucket" { return } else { fail f.error("drop-bucket", config.bucket) }
+        }
+    }
+    fn supports_kms() -> bool { true }
+}
+
+/// Where requests go.
+struct Target {
+    /// Scheme and host, then the bucket if it isn't part of the host. No slash at the end.
+    url: str
+    /// `url` without the scheme and host, as signed.
+    path: str
+    /// The `Host` header, as signed.
+    host: str
+}
+
+fn Config.target(c: Config) -> Target fails { objstore.Error } {
+    if c.sse != "" && c.sse != "AES256" && c.sse != "aws:kms" { fail bad_config("invalid SSE mode \"${c.sse}\"") }
+    if c.kms_key != "" && c.sse != "aws:kms" { fail bad_config("KMS key id requires aws:kms SSE mode") }
+    if c.bucket.is_empty() { fail bad_config("bucket name is empty") }
+    let base = c.endpoint.clone()
+    let bucket = "/"
+    std.enc.push_percent(mut bucket, c.bucket, .Component)
+    if base.is_empty() {
+        let suffix = if c.aws_region.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" }
+        // AWS's certificates don't cover a bucket name with a dot.
+        if c.bucket.contains(".") {
+            base = "https://s3.${c.aws_region}.$suffix"
+        } else {
+            base = "https://${c.bucket}.s3.${c.aws_region}.$suffix"
+            bucket = ""
+        }
+    }
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    let url = http.parse_url(base) catch { _ => fail bad_config("invalid endpoint \"$base\"") }
+    let port = if url.port == http.default_port(url.scheme) { "" } else { ":${url.port}" }
+    let scheme = if url.scheme is .Https { "https" } else { "http" }
+    let host = "${url.host}$port"
+    if !c.allowed_endpoints.is_empty() && (c.endpoint.is_empty() || !c.allowed_endpoints.contains("$scheme://$host")) {
+        fail bad_config("endpoint denied by allow-list")
+    }
+    let path = if url.target == "/" { bucket } else { "${url.target}$bucket" }
+    Target { url: "$scheme://$host$path", path, host }
+}
+
+/// One S3 request. `operation` is S3's name for it, which errors mention.
+struct Request {
+    operation: str
+    method: http.Method
+    key: str = ""
+    /// Escaped, and sorted by name.
+    query: str = ""
+    /// Lower-case names.
+    headers: Vec<(str, str)> = []
+    body: Vec<u8> = []
+    /// The bytes a GET asks for: offset and length.
+    range: Option<(u64, u64)> = .None
+    /// Never send this twice.
+    once: bool = false
+}
+
+/// Why a request failed. `text` reads as Go's SDK would put it.
+struct Failure {
+    kind: objstore.Kind = .Other
+    status: u16 = 0
+    code: str = ""
+    text: str = ""
+}
+
+/// Whether Go's SDK would send the request again after this answer.
+fn retryable(status: u16, code: str) -> bool {
+    match status { 429 | 500 | 502 | 503 | 504 => return true, _ => () }
+    match code {
+        "RequestTimeout" | "RequestTimeoutException" | "Throttling" | "ThrottlingException" | "ThrottledException"
+            | "RequestThrottledException" | "TooManyRequestsException" | "ProvisionedThroughputExceededException"
+            | "TransactionInProgressException" | "RequestLimitExceeded" | "BandwidthLimitExceeded"
+            | "LimitExceededException" | "RequestThrottled" | "SlowDown" | "PriorRequestNotComplete"
+            | "EC2ThrottledException" => true,
+        _ => false,
+    }
+}
+
+/// The failure as `op` on `key` reports it.
+fn Failure.error(f: Failure, op: str, key: str) -> objstore.Error {
+    let kind = f.kind
+    let text = f.text
+    let wrap: Vec<objstore.Kind> = []
+    if op.starts_with("get") {
+        if f.code == "NoSuchKey" || f.code == "NotFound" { wrap.push(.NotFound) }
+        if f.code == "InvalidRange" { wrap.push(.Range) }
+    }
+    if op.starts_with("put-if") && f.code == "ConditionalRequestConflict" { wrap.push(.Conflict) }
+    if f.code == "NoSuchBucket" { wrap.push(.NotFound) }
+    if f.status == 403 || f.code == "AccessDenied" || f.code.starts_with("KMS.") { wrap.push(.AccessDenied) }
+    for k in wrap {
+        kind = k
+        text = "${k.text()}: $text"
+    }
+    objstore.Error.because(op, key, kind, text)
+}
+
+/// How one attempt at a request failed.
+struct Attempt {
+    failure: Failure
+    /// Whether another attempt may work.
+    again: bool = false
+    /// The failure isn't about the operation as a whole, so its text doesn't name it.
+    bare: bool = false
+}
+
+/// Sends `request`, again if that may help, and returns a successful answer with its whole body.
+fn send(config: Config, target: Target, request: Request) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    // Without a key these would act on the bucket: DELETE would remove it.
+    if request.key.is_empty() && request.operation.ends_with("Object") {
+        fail Failure { kind: .InvalidKey, text: "operation error S3: ${request.operation}, $NO_KEY" }
+    }
+    let limit = if request.once { 1 } else { std.num.max(config.attempts, 1) }
+    loop (attempt: u64 = 1) {
+        let failed = match (try attempt_once(config, target, request)) {
+            .Ok(answer) => return answer,
+            .Err(e) => e,
+        }
+        if !failed.again || attempt >= limit {
+            if failed.bare { fail failed.failure }
+            let tries = if failed.again { "exceeded maximum number of attempts, $limit, " } else { "" }
+            let text = "operation error S3: ${request.operation}, $tries${failed.failure.text}"
+            fail Failure { text, ..failed.failure }
+        }
+        objstore.backoff("", "", attempt, config.max_backoff) catch {
+            e => fail Failure { kind: e.kind, text: e.kind.text() }
+        }
+        continue(attempt + 1)
+    }
+}
+
+fn attempt_once(config: Config, target: Target, request: Request) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock } fails { Attempt } {
+    let sent = signed(config, target, request) catch {
+            e => fail Attempt { failure: Failure { text: "invalid header: $e" } }
+        }
+    let opened = http.Client.open(sent) catch { e => fail unanswered(e) }
+    let (status, headers, body) = opened.into_parts()
+    defer http.Client.close_body_quiet(move body)
+    let length: Option<u64> = if headers.get("Content-Length") is .Some(n) { (try std.num.parse_u64(n)).ok() } else { .None }
+    let good = status >= 200 && status < 300
+    if good && request.range is .Some((offset, count)) {
+        // A server that ignores Range must not turn a small read into a whole download.
+        if length != .Some(count) || !range_matches(headers.get("Content-Range") ?? "", offset, count) {
+            fail Attempt { failure: Failure { kind: .Range, text: objstore.Kind.Range.text() }, bare: true }
+        }
+    }
+    let data: Vec<u8> = Vec.with_capacity(std.num.min(length ?? 0, 64 << 20))
+    loop {
+        let chunk = http.Client.read_body(mut body, 1 << 20) catch {
+            e => {
+                if e is .Request { kind: .Cancelled, .. } { fail unanswered(e) }
+                if !good { break }
+                let why = if length is .Some(n) { "short read: got ${data.len()} bytes, ContentLength says $n" } else { e.describe() }
+                fail Attempt { failure: Failure { text: why }, again: true, bare: true }
+            }
+        }
+        data.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    if !good { fail refused(request.operation, status, headers, data) }
+    http.ClientResponse { status, headers, body: data }
+}
+
+/// Whether `value`, a Content-Range header, is exactly `count` bytes from `offset`.
+fn range_matches(value: str, offset: u64, count: u64) -> bool {
+    let want = "bytes $offset-${offset + count - 1}/"
+    if !value.starts_with(want) { return false }
+    (std.num.parse_u64(value[want.len()..]) ?? 0) >= offset + count
+}
+
+/// No answer came back at all.
+fn unanswered(e: http.ClientError) -> Attempt {
+    if e is .Request { kind: .Cancelled, .. } {
+        return Attempt { failure: Failure { kind: .Cancelled, text: objstore.Kind.Cancelled.text() }, bare: true }
+    }
+    let again = if e is .Request { kind, .. } {
+        match kind { .Connect { .. } | .Dns { .. } | .Timeout { .. } | .Transport { .. } | .BodyRead { .. } => true, _ => false }
+    } else { false }
+    let text = "https response error StatusCode: 0, RequestID: , HostID: , request send failed, ${e.describe()}"
+    Attempt { failure: Failure { text }, again }
+}
+
+/// The store answered with an error.
+fn refused(operation: str, status: u16, headers: http.ClientHeaders, body: [u8]) -> Attempt {
+    let code = ""
+    let message = ""
+    // An answer without a proper body, such as any to HEAD, goes by its status.
+    let read = try each_element(body) { parent, name, text =>
+        if parent == "Error" && name == "Code" { code = text.clone() }
+        if parent == "Error" && name == "Message" { message = text.clone() }
+    }
+    if read.is_err() || code.is_empty() {
+        message = status_text(status)
+        code = message.replace(" ", "")
+    }
+    // Go's SDK has types for these, which print without "api error".
+    let typed = match operation {
+        "GetObject" => code == "NoSuchKey" || code == "InvalidObjectState",
+        "ListObjectsV2" => code == "NoSuchBucket",
+        "CreateBucket" => code == "BucketAlreadyExists" || code == "BucketAlreadyOwnedByYou",
+        _ => false,
+    }
+    let label = if typed { "" } else { "api error " }
+    let request_id = headers.get("X-Amz-Request-Id") ?? ""
+    let host_id = headers.get("X-Amz-Id-2") ?? ""
+    let text = "https response error StatusCode: $status, RequestID: $request_id, HostID: $host_id, $label$code: $message"
+    let again = retryable(status, code)
+    Attempt { failure: Failure { status, code, text }, again }
+}
+
+/// Go's name for a status, where Blood's differs.
+fn status_text(status: u16) -> str {
+    if status == 416 { "Requested Range Not Satisfiable" } else { http.reason(status) }
+}
+
+/// `request` as sent, with its signature.
+fn signed(config: Config, target: Target, request: Request) -> http.ClientRequest
+    needs { std.sys.Clock } fails { http.InvalidHeader } {
+    let path = target.path.clone()
+    if !request.key.is_empty() { push_key(mut path, request.key) }
+    if path.is_empty() { path = "/" }
+    let payload = std.enc.hex_32(std.crypto.sha256(request.body))
+    let stamp = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%dT%H%M%SZ")
+    let headers = request.headers.clone()
+    headers.push(("host", target.host.clone()))
+    headers.push(("x-amz-content-sha256", payload.clone()))
+    headers.push(("x-amz-date", stamp.clone()))
+    if !config.session_token.is_empty() { headers.push(("x-amz-security-token", config.session_token.clone())) }
+    headers.sort_by { a, b => a.0.cmp(b.0) }
+    let proof = authorization(config, http.method_name(request.method), path, request.query, headers, payload, stamp)
+    let origin = target.url[..target.url.len() - target.path.len()]
+    let question = if request.query.is_empty() { "" } else { "?" }
+    let sent = http.ClientRequest.new(request.method, "$origin$path$question${request.query}")
+        .with_timeout(http.ClientTimeout { headers_ms: config.timeout_ms, total_ms: config.timeout_ms, idle_ms: config.timeout_ms })
+        .with_max_response_bytes(std.u64.MAX)
+        .with_header("Authorization", proof)?
+    if !request.body.is_empty() { sent = sent.with_bytes_body(request.body.clone()) }
+    for h in headers { if h.0 != "host" { sent = sent.with_header(h.0, h.1)? } }
+    // Blood's client sends a PUT again by itself when a reused connection turns out to be closed. A conditional PUT
+    // could then meet its own write and report a won race as lost. This asks for a new connection, which it never
+    // sends twice on.
+    if request.once { sent = sent.with_header("Connection", "close")? }
+    sent
+}
+
+/// Appends `/` and `key`, escaped but for its slashes.
+fn push_key(mut path: str, key: str) {
+    for part in key.split("/") {
+        path.push("/")
+        std.enc.push_percent(mut path, part, .Component)
+    }
+}
+
+/// Appends `name=value`, escaped. Call it in the order of the names.
+fn push_query(mut query: str, name: str, value: str) {
+    if !query.is_empty() { query.push("&") }
+    query.push(name)
+    query.push("=")
+    std.enc.push_percent(mut query, value, .Component)
+}
+
+/// Calls `visit` with the parent, name and text of each element of `doc`, at its end.
+fn each_element(doc: [u8], visit: |str, str, str| -> ()) fails { std.Malformed } {
+    let scan = xml.Scanner.new()
+    scan.push(doc)
+    scan.finish()
+    let open: Vec<str> = []
+    let text = ""
+    loop {
+        let step = scan.next() catch { _ => fail std.Malformed { at: scan.offset() } }
+        let token = match step { .Token { token } => token, _ => break }
+        let name = std.text.from_utf8_slice(token.local(scan.buffer()))?
+        match token.kind {
+            .StartTag => {
+                open.push(name)
+                text = ""
+            }
+            .EmptyTag => visit(if open.is_empty() { "" } else { open[open.len() - 1] }, name, ""),
+            .Text => text.push(xml.decode(token.content(scan.buffer()))),
+            .Cdata => text.push(std.text.from_utf8_slice(token.content(scan.buffer()))?),
+            .EndTag => {
+                if open.is_empty() || (open.pop() ?? "") != name { fail std.Malformed { at: scan.offset() } }
+                visit(if open.is_empty() { "" } else { open[open.len() - 1] }, name, text)
+                text = ""
+            }
+            _ => (),
+        }
+    }
+    if !open.is_empty() { fail std.Malformed { at: scan.offset() } }
+}
+
+/// One answer to ListObjectsV2.
+struct Listing {
+    objects: Vec<objstore.ObjectMeta> = []
+    prefixes: Vec<str> = []
+    truncated: bool = false
+    token: str = ""
+}
+
+/// What to list. An empty string or a zero is left out of the request.
+struct Search {
+    prefix: str
+    after: str = ""
+    token: str = ""
+    delimiter: str = ""
+    limit: u64 = 0
+}
+
+fn search(config: Config, target: Target, s: Search) -> Listing
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let query = ""
+    if !s.token.is_empty() { push_query(mut query, "continuation-token", s.token) }
+    if !s.delimiter.is_empty() { push_query(mut query, "delimiter", s.delimiter) }
+    push_query(mut query, "list-type", "2")
+    if s.limit > 0 { push_query(mut query, "max-keys", "${s.limit}") }
+    push_query(mut query, "prefix", s.prefix)
+    if !s.after.is_empty() { push_query(mut query, "start-after", s.after) }
+    let answer = send(config, target, Request { operation: "ListObjectsV2", method: .Get, query })?
+    read_listing(answer.body) catch {
+        _ => fail Failure { text: "operation error S3: ListObjectsV2, deserialization failed" }
+    }
+}
+
+fn read_listing(body: [u8]) -> Listing fails { std.Malformed } {
+    let out = Listing {}
+    let key = ""
+    let size: u64 = 0
+    let modified = std.time.Timestamp { ns: 0 }
+    let whole = false
+    let bad = false
+    each_element(body) { parent, name, text =>
+        match parent {
+            "Contents" => match name {
+                "Key" => key = text.clone(),
+                "Size" => size = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => { bad = true; 0 } },
+                "LastModified" => modified = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => { bad = true; modified } },
+                _ => (),
+            },
+            "CommonPrefixes" => if name == "Prefix" { out.prefixes.push(text.clone()) },
+            "ListBucketResult" => match name {
+                "IsTruncated" => out.truncated = text.trim() == "true",
+                "NextContinuationToken" => out.token = text.clone(),
+                "Contents" => {
+                    out.objects.push(objstore.ObjectMeta { key: key.clone(), size, modified })
+                    size = 0
+                    modified = std.time.Timestamp { ns: 0 }
+                }
+                _ => (),
+            },
+            "" => whole = name == "ListBucketResult",
+            _ => (),
+        }
+    }?
+    // Anything else would pass for an empty bucket.
+    if !whole || bad { fail std.Malformed { at: 0 } }
+    out
+}
+
+/// Every page, by the server's own token: R2 mishandles `start-after` when it isn't an existing key.
+fn search_all(config: Config, target: Target, prefix: str, delimiter: str) -> Listing
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let all = Listing {}
+    loop {
+        let page = search(config, target, Search { prefix: prefix.clone(), token: all.token.clone(), delimiter: delimiter.clone() })?
+        for o in page.objects { all.objects.push(o.clone()) }
+        for p in page.prefixes { all.prefixes.push(p.clone()) }
+        if !page.truncated || page.token.is_empty() { return all }
+        all.token = page.token.clone()
+    }
+}
+
+/// The headers that encrypt an object. The caller's key wins over the bucket's settings.
+fn encryption(config: Config, options: objstore.Options) -> Vec<(str, str)> {
+    let mode = if options.kms_key.is_empty() { config.sse } else { "aws:kms" }
+    let key = if options.kms_key.is_empty() { config.kms_key } else { options.kms_key }
+    let headers: Vec<(str, str)> = []
+    if !mode.is_empty() { headers.push(("x-amz-server-side-encryption", mode.clone())) }
+    if !key.is_empty() { headers.push(("x-amz-server-side-encryption-aws-kms-key-id", key.clone())) }
+    headers
+}
+
+/// Writes only if `condition` holds, and returns whether it did.
+///
+/// It is sent once: a failed write may have landed, and a second would then find the first and report a won race as
+/// lost. A 409 means that the store never decided, so it is an error to retry and not a `false`.
+fn put_conditional(
+    config: Config, target: Target, op: str, key: str, data: [u8], move condition: (str, str), options: objstore.Options,
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Random } fails { objstore.Error } {
+    let headers = encryption(config, options)
+    headers.push(condition)
+    let request = Request { operation: "PutObject", method: .Put, key: key.clone(), headers, body: data.to_vec(), once: true }
+    let _ = send(config, target, request) catch {
+        f => {
+            if f.code == "PreconditionFailed" || (op == "put-if-match" && f.code == "NoSuchKey") { return false }
+            fail f.error(op, key)
+        }
+    }
+    true
+}
+
+fn read(
+    config: Config, target: Target, key: str, move headers: Vec<(str, str)>, range: Option<(u64, u64)>,
+) -> http.ClientResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    if range is .Some((offset, count)) { headers.push(("range", "bytes=$offset-${offset + count - 1}")) }
+    send(config, target, Request { operation: "GetObject", method: .Get, key: key.clone(), headers, range })?
+}
+
+fn delete_one(config: Config, target: Target, op: str, key: str)
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { objstore.Error } {
+    let _ = send(config, target, Request { operation: "DeleteObject", method: .Delete, key: key.clone() }) catch {
+            f => fail f.error(op, key)
+        }
+}
+
+/// Deletes in batches and stops at the first that fails. S3 answers 200 even when it couldn't delete some keys, and
+/// lists those.
+fn delete_all(config: Config, target: Target, keys: [str])
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { objstore.DeleteError } {
+    loop (start: u64 = 0) {
+        if start >= keys.len() { return }
+        let end = std.num.min(start + DELETE_BATCH, keys.len())
+        if std.tasks.scope_cancelled() {
+            fail objstore.DeleteError.all(keys[start..], objstore.Error.new("delete-many", "", .Cancelled), true)
+        }
+        // By key, each failure in this batch. An empty key stands for all of them.
+        let failed: Map<str, Failure> = delete_batch(config, target, keys[start..end])
+        if failed.len() > 0 {
+            let failures: Vec<objstore.DeleteFailure> = []
+            for i in start..keys.len() {
+                let key = keys[i].clone()
+                let whole = failed.get_view("")
+                let error = if whole is .Some(f) { f.error("delete-many", key) }
+                    else if i >= end { objstore.Error { kind: .Other, message: "not attempted after batch failure" } }
+                    else if failed.get_view(key) is .Some(f) { f.error("delete-many", key) }
+                    else { continue }
+                failures.push(objstore.DeleteFailure { key, error, unattempted: i >= end })
+            }
+            fail objstore.DeleteError { failures }
+        }
+        continue(end)
+    }
+}
+
+fn delete_batch(config: Config, target: Target, keys: [str]) -> Map<str, Failure>
+    needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let failed: Map<str, Failure> = Map.new()
+    let doc = std.bytes.Bytes.new()
+    doc.push_str("<Delete xmlns=\"$XMLNS\">")
+    for key in keys {
+        let escaped = std.bytes.Bytes.new()
+        xml.escape_text(mut escaped, key)
+        // XML can't hold every control character, and dropping one would delete another key.
+        if xml.decode(escaped) != key {
+            let _ = send(config, target, Request { operation: "DeleteObject", method: .Delete, key: key.clone() }) catch {
+                f => { failed.insert(key.clone(), f); continue }
+            }
+            continue
+        }
+        doc.push_str("<Object><Key>")
+        doc.push_bytes(escaped)
+        doc.push_str("</Key></Object>")
+    }
+    doc.push_str("<Quiet>true</Quiet></Delete>")
+    let body = doc.into_vec()
+    let sum = std.enc.base64_str(std.crypto.md5(body), .Standard)
+    let request = Request { operation: "DeleteObjects", method: .Post, query: "delete=", headers: [("content-md5", sum)], body }
+    let answer = send(config, target, request) catch {
+        f => {
+            failed.insert("", f)
+            return failed
+        }
+    }
+    let key = ""
+    let code = ""
+    let message = ""
+    let whole = false
+    let read = try each_element(answer.body) { parent, name, text =>
+        match parent {
+            "Error" => match name {
+                "Key" => key = text.clone(),
+                "Code" => code = text.clone(),
+                "Message" => message = text.clone(),
+                _ => (),
+            },
+            "DeleteResult" => if name == "Error" {
+                failed.insert(key.clone(), Failure { code: code.clone(), text: "api error $code: $message" })
+            },
+            "" => whole = name == "DeleteResult",
+            _ => (),
+        }
+    }
+    if read.is_err() || !whole {
+        failed.insert("", Failure { text: "operation error S3: DeleteObjects, deserialization failed" })
+    }
+    failed
+}

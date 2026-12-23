@@ -1,0 +1,40 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+//
+// These run without a network: a stub answers at once, so they time this package's own work. Go's
+// `BenchmarkGetRange` also counts a round trip to a local server.
+namespace s3.s3_bench
+
+/// Reads `size` bytes from a stub with `length` as their Content-Length.
+priv fn read(mut b: std.perf.Bencher, size: u64) -> u64 {
+    let body = [((i * 37 + 11) & 255).to_u8() for i in 0..size]
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Length", "$size") ?? ()
+    headers.set("Content-Range", "bytes 0-${size - 1}/$size") ?? ()
+    let stub = http.ClientStubConfig { default_reply: .Some(.Ok { status: 206, headers, body }), ..http.ClientStubConfig.empty() }
+    let config = s3.Config { endpoint: "http://store:9000", bucket: "b", aws_region: "auto", access_key: "k", secret_key: "s" }
+    let total = provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(stub) } {
+        read_all(mut b, config, size) ?? 0
+    }
+    assert total > 0
+    total
+}
+
+priv fn read_all(mut b: std.perf.Bencher, config: s3.Config, size: u64) -> u64
+    needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random } fails { objstore.Error, s3.Failure } {
+    let target = config.target()?
+    let total: u64 = 0
+    while b.step() {
+        total += s3.read(config, target, "k", [], .Some((0, size)))?.body.len()
+        http.ClientStubCtrl.clear_requests()
+    }
+    total
+}
+
+/// BenchmarkGetRange
+pub fn bench_get_range(mut b: std.perf.Bencher) -> u64 { read(mut b, 1) }
+
+/// BenchmarkReadBodyKnownLength/1MiB
+pub fn bench_read_body_1_mib(mut b: std.perf.Bencher) -> u64 { read(mut b, 1 << 20) }
+
+/// BenchmarkReadBodyKnownLength/8MiB
+pub fn bench_read_body_8_mib(mut b: std.perf.Bencher) -> u64 { read(mut b, 8 << 20) }

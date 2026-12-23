@@ -1,0 +1,38 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace s3
+
+fn signature(token: str, method: str, path: str, query: str, headers: [(str, str)], body: str) -> str {
+    let config = Config {
+        bucket: "b", access_key: "AKIAIOSFODNN7${"EXAMPLE"}", secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        session_token: token.clone(),
+    }
+    let payload = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(body)))
+    let stamp = "20130524T000000Z"
+    let all = headers.to_vec()
+    all.push(("x-amz-content-sha256", payload.clone()))
+    all.push(("x-amz-date", stamp.clone()))
+    if !token.is_empty() { all.push(("x-amz-security-token", token.clone())) }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let proof = authorization(config, method, path, query, all, payload, stamp)
+    proof[proof.find("Signature=") ?? 0..].clone()
+}
+
+test "signatures match Go's SDK" {
+    let host = ("host", "examplebucket.s3.amazonaws.com")
+    assert signature("", "GET", "/test.txt", "", [host.clone(), ("range", "bytes=0-9")], "")
+        == "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    assert signature("", "GET", "/", "lifecycle=", [host.clone()], "")
+        == "Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"
+    assert signature("", "GET", "/", "max-keys=2&prefix=J", [host], "")
+        == "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+}
+
+test "signatures match Go's SDK for escaped keys, encryption and temporary credentials" {
+    let host = ("host", "127.0.0.1:9000")
+    let kms = ("x-amz-server-side-encryption", "aws:kms")
+    let key = ("x-amz-server-side-encryption-aws-kms-key-id", "key a")
+    assert signature("tok/en+1==", "PUT", "/b/esc/a%20b%2B%25%C3%BC~%2A/x", "", [host.clone(), kms, key, ("if-match", "abc")], "Welcome to Amazon S3.")
+        == "Signature=2cd463c4f2feeaa2007ca4510e02fa3b2137dda0aa66a20d98b78b1723f516b4"
+    assert signature("", "GET", "/b", "continuation-token=a%2Fb%3D&delimiter=%2F&list-type=2&prefix=a%20b%2B~", [host], "")
+        == "Signature=d9bb344a0e1755e4ffc182f857b16d690b8c7b81e54aa25ee04c203cd34b2cfd"
+}

@@ -1,0 +1,27 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace s3
+
+priv fn hmac(key: [u8], data: str) -> [u8; 32] {
+    let mac = std.crypto.HmacSha256.new(key)
+    mac.update(data)
+    mac.finish()
+}
+
+/// The `Authorization` header of one request, by AWS Signature Version 4.
+///
+/// `path` and `query` are as sent, already escaped and with the query sorted by name. `headers` are the ones to
+/// sign, with lower-case names in order. `payload` is the hex SHA-256 of the body, and `stamp` is the time as
+/// `20130524T000000Z`.
+fn authorization(config: Config, method: str, path: str, query: str, headers: [(str, str)], payload: str, stamp: str) -> str {
+    let names = std.text.join([h.0.clone() for h in headers], ";")
+    let canonical = "$method\n$path\n$query\n"
+    for h in headers { canonical.push("${h.0}:${h.1.trim()}\n") }
+    canonical.push("\n$names\n$payload")
+    let day = stamp[..8]
+    let scope = "$day/${config.aws_region}/s3/aws4_request"
+    let text = "AWS4-HMAC-SHA256\n$stamp\n$scope\n${std.enc.hex_32(std.crypto.sha256(canonical))}"
+    let key = hmac("AWS4${config.secret_key}", day)
+    for part in [config.aws_region.clone(), "s3", "aws4_request"] { key = hmac(key, part) }
+    let signature = std.enc.hex_32(hmac(key, text))
+    "AWS4-HMAC-SHA256 Credential=${config.access_key}/$scope, SignedHeaders=$names, Signature=$signature"
+}

@@ -1,0 +1,476 @@
+// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+namespace s3.tests
+
+/// Gives `replies` in order, and the last one from then on. The stub below it records the requests.
+layer Script(move replies: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    let at: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let i = at.with { mut n => { n += 1; n - 1 } }
+        http.ClientStubCtrl.set_default_reply(.Some(replies[std.num.min(i, replies.len() - 1)].clone()))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+fn config() -> s3.Config {
+    s3.Config { endpoint: "http://store:9000", bucket: "b", access_key: "id", secret_key: "secret", max_backoff: std.time.millis(1) }
+}
+
+fn answer(status: u16, headers: [(str, str)], body: str) -> http.StubReply {
+    let all = http.ClientHeaders.new()
+    for h in headers { all.set(h.0, h.1) ?? () }
+    .Ok { status, headers: all, body: std.bytes.of_str(body) }
+}
+
+fn refusal(status: u16, code: str) -> http.StubReply {
+    answer(status, [], "<?xml version=\"1.0\"?><Error><Code>$code</Code><Message>$code</Message></Error>")
+}
+
+/// A 200 or 206 whose body stops after `sent`.
+fn cut(status: u16, headers: [(str, str)], sent: str) -> http.StubReply {
+    let all = http.ClientHeaders.new()
+    for h in headers { all.set(h.0, h.1) ?? () }
+    .BodyErr { status, headers: all, prefix: std.bytes.of_str(sent), kind: .Transport { detail: "connection reset" } }
+}
+
+fn listing(body: str) -> http.StubReply {
+    answer(200, [], "<?xml version=\"1.0\"?><ListBucketResult>$body</ListBucketResult>")
+}
+
+/// Each request as `METHOD URL`, without the endpoint.
+fn sent() -> Vec<str> needs { http.ClientStubCtrl } {
+    [r.url.replace("http://store:9000", "${http.method_name(r.method)} ") for r in http.ClientStubCtrl.requests()]
+}
+
+fn sent_header(i: u64, name: str) -> str needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.requests()[i].headers.get(name) ?? ""
+}
+
+fn kind<T>(r: Result<T, objstore.Error>) -> Option<objstore.Kind> { if r is .Err(e) { .Some(e.kind) } else { .None } }
+
+test "a conditional write is sent once, on its own connection" {
+    for (status, code) in [(500u16, "InternalError"), (429, "ServiceUnavailable")] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([refusal(status, code), refusal(412, "PreconditionFailed")]) } {
+                provide { s3.Bucket(config()) } {
+                    assert (try objstore.put_if_absent("k", [1])).is_err()
+                    assert http.ClientStubCtrl.request_count() == 1 && sent_header(0, "Connection") == "close"
+                }
+            }
+        }
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([refusal(status, code), refusal(412, "PreconditionFailed")]) } {
+                provide { s3.Bucket(config()) } {
+                    assert (try objstore.put_if_match("k", [1], "e")).is_err()
+                    assert http.ClientStubCtrl.request_count() == 1 && sent_header(0, "Connection") == "close"
+                }
+            }
+        }
+    }
+}
+
+test "only a failed precondition means another writer won" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+        answer(200, [], ""), answer(200, [], ""), refusal(412, "PreconditionFailed"), refusal(412, "PreconditionFailed"),
+        refusal(409, "ConditionalRequestConflict"), refusal(409, "ConditionalRequestConflict"), refusal(404, "NoSuchKey"),
+        refusal(404, "NoSuchKey"),
+    ]) } {
+            provide { s3.Bucket(config()) } {
+                assert objstore.put_if_absent("k", [1])? && objstore.put_if_match("k", [1], "e")?
+                assert !objstore.put_if_absent("k", [1])? && !objstore.put_if_match("k", [1], "e")?
+                assert kind(try objstore.put_if_absent("k", [1])) == .Some(.Conflict)
+                assert kind(try objstore.put_if_match("k", [1], "e")) == .Some(.Conflict)
+                // The key is gone, so it can't match. A new key can't be missing.
+                assert !objstore.put_if_match("k", [1], "e")?
+                assert (try objstore.put_if_absent("k", [1])).is_err()
+            }
+        }
+    }
+}
+
+test "If-Match is bare unless quotes are asked for" {
+    for (quote_etags, want) in [(false, "abc"), (true, "\"abc\"")] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([answer(200, [], "")]) } {
+                provide { s3.Bucket(s3.Config { quote_etags, ..config() }) } {
+                    for etag in ["abc", "\"abc\""] { assert objstore.put_if_match("k", [1], etag)? }
+                    assert sent_header(0, "If-Match") == want && sent_header(1, "If-Match") == want
+                }
+            }
+        }
+    }
+}
+
+test "a batch delete reports each key that failed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+        answer(200, [], "<DeleteResult><Error><Key>d/stuck</Key><Code>AccessDenied</Code><Message>no</Message></Error></DeleteResult>"),
+        listing("<IsTruncated>false</IsTruncated><Contents><Key>d/stuck</Key></Contents>"),
+        answer(200, [], "<DeleteResult><Error><Key>d/stuck</Key><Code>AccessDenied</Code><Message>no</Message></Error></DeleteResult>"),
+    ]) } {
+            provide { s3.Bucket(config()) } {
+                let failed = (try objstore.delete_many(["d/ok", "d/stuck"])).err()
+                assert failed is .Some(e) && e.failures.len() == 1 && e.failures[0].key == "d/stuck"
+                    && e.failures[0].error.kind == .AccessDenied && !e.failures[0].unattempted
+                // It must not list and delete the same key for ever.
+                assert kind(try objstore.drop_bucket()) == .Some(.AccessDenied)
+                assert http.ClientStubCtrl.request_count() == 3
+            }
+        }
+    }
+}
+
+test "a failed batch leaves the later ones unattempted" {
+    let keys = ["k$i" for i in 0u64..1500]
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([refusal(403, "AccessDenied")]) } {
+            provide { s3.Bucket(config()) } {
+                let failed = (try objstore.delete_many(keys)).err()
+                assert failed is .Some(e) && e.failures.len() == 1500 && !e.failures[999].unattempted && e.failures[1000].unattempted
+                assert http.ClientStubCtrl.request_count() == 1
+            }
+        }
+    }
+}
+
+test "a key that XML can't hold is deleted by itself" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([answer(204, [], ""), answer(200, [], "<DeleteResult/>")]) } {
+            provide { s3.Bucket(config()) } {
+                objstore.delete_many(["a\u{1}b", "c<d"])?
+                assert sent() == ["DELETE /b/a%01b", "POST /b?delete="]
+                let body = http.ClientStubCtrl.requests()[1].body
+                assert body is .Bytes { data } && std.text.from_utf8_slice(data)?.contains("<Object><Key>c&lt;d</Key></Object><Quiet>")
+            }
+        }
+    }
+}
+
+test "a request without a key is never sent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([answer(200, [], "")]) } {
+            provide { s3.Bucket(config()) } {
+                assert kind(try objstore.delete("")) == .Some(.InvalidKey)
+                assert kind(try objstore.put("", [1])) == .Some(.InvalidKey)
+                assert kind(try objstore.get("")) == .Some(.InvalidKey)
+                assert http.ClientStubCtrl.request_count() == 0
+            }
+        }
+    }
+}
+
+test "a page without prefixes isn't the end of them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+        listing("<IsTruncated>true</IsTruncated><NextContinuationToken>t1</NextContinuationToken><Contents><Key>ns/loose</Key></Contents>"),
+        listing("<IsTruncated>true</IsTruncated><NextContinuationToken>t2</NextContinuationToken><CommonPrefixes><Prefix>ns/one/</Prefix></CommonPrefixes>"),
+    ]) } {
+            provide { s3.Bucket(config()) } {
+                let page = objstore.list_prefixes_page("ns/", "", 1)?
+                assert page.items == ["ns/one/"] && page.next == "ns/one/"
+                assert sent() == ["GET /b?delimiter=%2F&list-type=2&max-keys=1&prefix=ns%2F",
+                    "GET /b?continuation-token=t1&delimiter=%2F&list-type=2&max-keys=1&prefix=ns%2F"]
+            }
+        }
+    }
+}
+
+test "whole listings follow the server's token and come out sorted" {
+    // R2 skips or repeats keys when `start-after` isn't an existing one.
+    let pages = [
+        listing("<IsTruncated>true</IsTruncated><NextContinuationToken>t1</NextContinuationToken><Contents><Key>ns/b</Key><Size>2</Size><LastModified>2026-11-30T01:02:03Z</LastModified></Contents><Contents><Key>ns/c</Key><Size>3</Size><LastModified>2026-11-30T01:02:04Z</LastModified></Contents><CommonPrefixes><Prefix>ns/z/</Prefix></CommonPrefixes>"),
+        listing("<IsTruncated>false</IsTruncated><Contents><Key>ns/a</Key><Size>1</Size><LastModified>2026-11-30T01:02:02Z</LastModified></Contents><CommonPrefixes><Prefix>ns/y/</Prefix></CommonPrefixes>"),
+    ]
+    let replies: Vec<http.StubReply> = []
+    for _ in 0u64..3 { for p in pages { replies.push(p.clone()) } }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script(replies) } {
+            provide { s3.Bucket(config()) } {
+                assert objstore.list("ns/")? == ["ns/a", "ns/b", "ns/c"]
+                let metas = objstore.list_meta("ns/")?
+                assert [m.key.clone() for m in metas] == ["ns/a", "ns/b", "ns/c"] && [m.size for m in metas] == [1u64, 2, 3]
+                assert metas[0].modified == std.time.parse_rfc3339("2026-11-30T01:02:02Z")?
+                assert objstore.list_prefixes("ns/")? == ["ns/y/", "ns/z/"]
+                assert sent()[1] == "GET /b?continuation-token=t1&list-type=2&prefix=ns%2F"
+            }
+        }
+    }
+}
+
+test "an answer that isn't a listing is not an empty bucket" {
+    for body in ["", "<html/>", "<ListBucketResult><Contents>", "<ListBucketResult><Contents><Key>k</Key><Size>x</Size></Contents></ListBucketResult>"] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([answer(200, [], body)]) } {
+                provide { s3.Bucket(config()) } {
+                    assert (try objstore.list_page("", "", 10)).is_err()
+                }
+            }
+        }
+    }
+}
+
+test "get_if_changed is one conditional request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+        answer(200, [("ETag", "\"new\"")], "new"), answer(304, [], ""), refusal(404, "NoSuchKey"), refusal(403, "AccessDenied"), answer(304, [], ""),
+    ]) } {
+            provide { s3.Bucket(config()) } {
+                assert objstore.get_if_changed("k", "\"old\"")? is .Some(o) && o.data == std.bytes.of_str("new") && o.etag == "\"new\""
+                assert objstore.get_if_changed("k", "\"old\"")?.is_none()
+                assert kind(try objstore.get_if_changed("k", "\"old\"")) == .Some(.NotFound)
+                assert kind(try objstore.get_if_changed("k", "\"old\"")) == .Some(.AccessDenied)
+                // Nobody asked whether it changed.
+                assert (try objstore.get_if_changed("k", "")).is_err()
+                assert sent_header(0, "If-None-Match") == "\"old\"" && sent_header(4, "If-None-Match") == ""
+                assert http.ClientStubCtrl.request_count() == 5
+            }
+        }
+    }
+}
+
+test "get_range takes only the range it asked for" {
+    let part = "bytes 2-5/10"
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([
+        answer(206, [("Content-Range", part), ("Content-Length", "4")], "2345"),
+        answer(200, [("Content-Length", "10")], "0123456789"),
+        answer(206, [("Content-Range", "bytes 3-6/10"), ("Content-Length", "4")], "3456"),
+        answer(206, [("Content-Range", "items 2-5/10"), ("Content-Length", "4")], "2345"),
+        answer(206, [("Content-Range", "bytes 2-5/5"), ("Content-Length", "4")], "2345"),
+        refusal(416, "InvalidRange"),
+    ]) } {
+            provide { s3.Bucket(config()) } {
+                assert objstore.get_range("k", 2, 4)? == std.bytes.of_str("2345")
+                for _ in 0u64..5 { assert kind(try objstore.get_range("k", 2, 4)) == .Some(.Range) }
+                assert sent_header(0, "Range") == "bytes=2-5" && http.ClientStubCtrl.request_count() == 6
+            }
+        }
+    }
+}
+
+test "a read is sent again after a passing failure" {
+    let good = answer(206, [("Content-Range", "bytes 2-5/10"), ("Content-Length", "4")], "2345")
+    for (status, code, failures, attempts) in [
+        (429u16, "ServiceUnavailable", 1u64, 2u64), (429, "TooManyRequests", 3, 3), (503, "ServiceUnavailable", 1, 2),
+        (403, "ServiceUnavailable", 1, 1), (400, "RequestTimeout", 1, 2),
+    ] {
+        let replies = [refusal(status, code) for _ in 0..failures]
+        replies.push(good.clone())
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script(replies) } {
+                provide { s3.Bucket(config()) } {
+                    let read = try objstore.get_range("東京", 2, 4)
+                    assert http.ClientStubCtrl.request_count() == attempts && read.is_ok() == (attempts > failures)
+                    assert sent()[0] == "GET /b/%E6%9D%B1%E4%BA%AC"
+                }
+            }
+        }
+    }
+}
+
+test "attempts sets how often a request is sent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([refusal(429, "ServiceUnavailable")]) } {
+            provide { s3.Bucket(s3.Config { attempts: 1, ..config() }) } {
+                assert (try objstore.get("k")).is_err() && http.ClientStubCtrl.request_count() == 1
+            }
+        }
+    }
+}
+
+test "a body cut short is read again, three times in all" {
+    let head: Vec<(str, str)> = [("Content-Length", "10"), ("ETag", "\"e\"")]
+    let good = answer(200, head, "0123456789")
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([cut(200, head, ""), good.clone(), cut(200, head, "012"), cut(200, head, "0"), good.clone(), cut(200, head, "")]) } {
+            provide { s3.Bucket(config()) } {
+                assert objstore.get("k")? == std.bytes.of_str("0123456789") && http.ClientStubCtrl.request_count() == 2
+                assert objstore.get_with_etag("k")?.data == std.bytes.of_str("0123456789") && http.ClientStubCtrl.request_count() == 5
+                let failed = (try objstore.get("k")).err()
+                assert failed is .Some(e) && e.message == "store: get k: short read: got 0 bytes, ContentLength says 10"
+                assert http.ClientStubCtrl.request_count() == 8
+            }
+        }
+    }
+}
+
+test "cancelling stops the wait before another attempt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([refusal(429, "ServiceUnavailable")]) } {
+            provide { s3.Bucket(s3.Config { max_backoff: std.time.seconds(20), ..config() }) } {
+                let start = std.sys.Clock.now()
+                let read = scope {
+                    let token = std.tasks.scope_token()
+                    let waiting = fork { try objstore.get("k") }
+                    while http.ClientStubCtrl.request_count() == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+                    token.cancel()
+                    waiting.join_ok()
+                }
+                assert kind(read) == .Some(.Cancelled) && http.ClientStubCtrl.request_count() == 1
+                assert std.sys.Clock.now() - start < 1_000_000_000
+            }
+        }
+    }
+}
+
+test "ensure_bucket creates only a missing bucket" {
+    for (status, requests, fine) in [(200u16, 1u64, true), (404, 2, true), (403, 1, false)] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([answer(status, [], ""), answer(200, [], "")]) } {
+                provide { s3.Bucket(config()) } {
+                    assert (try objstore.ensure_bucket()).is_ok() == fine && http.ClientStubCtrl.request_count() == requests
+                }
+            }
+        }
+    }
+}
+
+test "only AWS outside us-east-1 is told where to create a bucket" {
+    for (aws_region, endpoint, told) in [("us-east-1", "", false), ("eu-west-1", "", true), ("eu-west-1", "http://store:9000", false)] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([answer(404, [], ""), answer(200, [], "")]) } {
+                provide { s3.Bucket(s3.Config { aws_region: aws_region.clone(), endpoint: endpoint.clone(), ..config() }) } {
+                    objstore.ensure_bucket()?
+                    let body = http.ClientStubCtrl.requests()[1].body
+                    let text = if body is .Bytes { data } { std.text.from_utf8_slice(data)? } else { "" }
+                    assert text.contains("<LocationConstraint>eu-west-1</LocationConstraint>") == told && (told || text.is_empty())
+                }
+            }
+        }
+    }
+}
+
+test "drop_bucket is fine when the bucket is already gone" {
+    let empty = listing("<IsTruncated>false</IsTruncated>")
+    for (first, then, fine) in [
+        (refusal(404, "NoSuchBucket"), refusal(500, "Unused"), true), (empty.clone(), refusal(404, "NoSuchBucket"), true),
+        (empty.clone(), refusal(403, "AccessDenied"), false),
+    ] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script([first.clone(), then.clone()]) } {
+                provide { s3.Bucket(config()) } {
+                    assert (try objstore.drop_bucket()).is_ok() == fine
+                }
+            }
+        }
+    }
+}
+
+test "writes name their encryption key" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([answer(200, [], "")]) } {
+            provide { s3.Bucket(s3.Config { sse: "AES256", ..config() }) } {
+                objstore.put("k", [1])?
+                objstore.put("k", [1], objstore.Options { kms_key: "mine" })?
+                assert sent_header(0, "x-amz-server-side-encryption") == "AES256"
+                assert sent_header(0, "x-amz-server-side-encryption-aws-kms-key-id") == ""
+                assert sent_header(1, "x-amz-server-side-encryption") == "aws:kms"
+                assert sent_header(1, "x-amz-server-side-encryption-aws-kms-key-id") == "mine"
+            }
+        }
+    }
+}
+
+/// What `op` reports when the store answers `status`, with `code` in the body unless it is empty.
+fn message_of(op: str, status: u16, code: str) -> str needs { std.sys.Clock, std.sys.Random } fails { objstore.Error } {
+    let body = if code.is_empty() { "" } else { "<Error><Code>$code</Code><Message>msg &amp; more</Message></Error>" }
+    let reply = answer(status, [("X-Amz-Request-Id", "RID"), ("X-Amz-Id-2", "HID")], body)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([reply]) } {
+            provide { s3.Bucket(config()) } {
+                let failed: Option<objstore.Error> = match op {
+                    "get" => (try objstore.get("k")).err(),
+                    "get-range" => (try objstore.get_range("k", 2, 4)).err(),
+                    "put" => (try objstore.put("k", [1])).err(),
+                    "put-if-absent" => (try objstore.put_if_absent("k", [1])).err(),
+                    "put-if-match" => (try objstore.put_if_match("k", [1], "e")).err(),
+                    "list-page" => (try objstore.list_page("p/", "", 10)).err(),
+                    "ensure" => (try objstore.ensure_bucket()).err(),
+                    _ => (try objstore.drop_bucket()).err(),
+                }
+                if failed is .Some(e) { e.message.clone() } else { "" }
+            }
+        }
+    }
+}
+
+test "errors read as Go's do" {
+    // Copied from what Go's package printed for the same answers.
+    let of = "RequestID: RID, HostID: HID"
+    for (op, status, code, want) in [
+        ("get", 404u16, "NoSuchKey", "store: get k: store: object not found: operation error S3: GetObject, https response error StatusCode: 404, $of, NoSuchKey: msg & more"),
+        ("get", 404, "NoSuchBucket", "store: get k: store: object not found: operation error S3: GetObject, https response error StatusCode: 404, $of, api error NoSuchBucket: msg & more"),
+        ("get", 404, "", "store: get k: store: object not found: operation error S3: GetObject, https response error StatusCode: 404, $of, api error NotFound: Not Found"),
+        ("get-range", 416, "InvalidRange", "store: get-range k: store: invalid object range: operation error S3: GetObject, https response error StatusCode: 416, $of, api error InvalidRange: msg & more"),
+        ("put", 404, "NoSuchKey", "store: put k: operation error S3: PutObject, https response error StatusCode: 404, $of, api error NoSuchKey: msg & more"),
+        ("put", 400, "KMS.DisabledException", "store: put k: store: access denied: operation error S3: PutObject, https response error StatusCode: 400, $of, api error KMS.DisabledException: msg & more"),
+        ("put", 500, "InternalError", "store: put k: operation error S3: PutObject, exceeded maximum number of attempts, 3, https response error StatusCode: 500, $of, api error InternalError: msg & more"),
+        ("put-if-absent", 500, "InternalError", "store: put-if-absent k: operation error S3: PutObject, exceeded maximum number of attempts, 1, https response error StatusCode: 500, $of, api error InternalError: msg & more"),
+        ("put-if-match", 409, "ConditionalRequestConflict", "store: put-if-match k: store: conditional write conflict, retry: operation error S3: PutObject, https response error StatusCode: 409, $of, api error ConditionalRequestConflict: msg & more"),
+        ("put-if-match", 404, "", "store: put-if-match k: operation error S3: PutObject, https response error StatusCode: 404, $of, api error NotFound: Not Found"),
+        ("list-page", 404, "NoSuchBucket", "store: list-page p/: store: object not found: operation error S3: ListObjectsV2, https response error StatusCode: 404, $of, NoSuchBucket: msg & more"),
+        ("ensure", 416, "", "store: head-bucket b: operation error S3: HeadBucket, https response error StatusCode: 416, $of, api error RequestedRangeNotSatisfiable: Requested Range Not Satisfiable"),
+        ("ensure", 404, "", "store: create-bucket b: operation error S3: CreateBucket, https response error StatusCode: 404, $of, api error NotFound: Not Found"),
+        ("drop", 403, "AccessDenied", "store: drop-bucket b: store: access denied: store: list-page : store: access denied: operation error S3: ListObjectsV2, https response error StatusCode: 403, $of, api error AccessDenied: msg & more"),
+    ] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { assert message_of(op, status, code)? == want }
+    }
+}
+
+test "a missing bucket is not found, whatever the operation" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([refusal(404, "NoSuchBucket")]) } {
+            provide { s3.Bucket(config()) } {
+                assert kind(try objstore.get("k")) == .Some(.NotFound) && kind(try objstore.get_with_etag("k")) == .Some(.NotFound)
+                assert kind(try objstore.get_range("k", 0, 1)) == .Some(.NotFound)
+                assert kind(try objstore.get_if_changed("k", "e")) == .Some(.NotFound)
+                assert kind(try objstore.put("k", [1])) == .Some(.NotFound) && kind(try objstore.delete("k")) == .Some(.NotFound)
+                assert kind(try objstore.put_if_absent("k", [1])) == .Some(.NotFound)
+                // Not `false`: nobody else won.
+                assert kind(try objstore.put_if_match("k", [1], "e")) == .Some(.NotFound)
+                assert kind(try objstore.list_page("", "", 1)) == .Some(.NotFound) && kind(try objstore.list("")) == .Some(.NotFound)
+                assert kind(try objstore.list_prefixes_page("", "", 1)) == .Some(.NotFound)
+            }
+        }
+    }
+}
+
+test "a config that makes no sense is refused" {
+    let aws = s3.Config { endpoint: "", ..config() }
+    let allowed: Vec<str> = ["https://good.example"]
+    for (bad, want) in [
+        (s3.Config { sse: "rot13", ..config() }, "store: invalid SSE mode \"rot13\""),
+        (s3.Config { sse: "AES256", kms_key: "k", ..config() }, "store: KMS key id requires aws:kms SSE mode"),
+        (s3.Config { bucket: "", ..config() }, "store: bucket name is empty"),
+        (s3.Config { endpoint: "store:9000", ..config() }, "store: invalid endpoint \"store:9000\""),
+        (s3.Config { allowed_endpoints: allowed.clone(), ..config() }, "store: endpoint denied by allow-list"),
+        (s3.Config { endpoint: "http://good.example", allowed_endpoints: allowed.clone(), ..config() }, "store: endpoint denied by allow-list"),
+        (s3.Config { endpoint: "https://good.example.evil.test", allowed_endpoints: allowed.clone(), ..config() }, "store: endpoint denied by allow-list"),
+        // The list names endpoints, so it can't allow the default one.
+        (s3.Config { allowed_endpoints: allowed.clone(), ..aws }, "store: endpoint denied by allow-list"),
+        (s3.Config { endpoint: "https://good.example", allowed_endpoints: allowed.clone(), ..config() }, ""),
+    ] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let made = try { provide { s3.Bucket(bad.clone()) } { () } }
+            assert (if made is .Err(e) { e.message.clone() } else { "" }) == want
+        }
+    }
+}
+
+/// Needs a real store: `OBJSTORE_TEST_S3=http://127.0.0.1:19000`, with the keys `minioadmin`.
+test "a real store passes the conformance checks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let endpoint = std.sys.Env.var("OBJSTORE_TEST_S3") ?? ""
+        if endpoint.is_empty() { return }
+        provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+            let bucket = "blood-s3-${std.sys.Clock.wall().ns}"
+            provide { s3.Bucket(s3.Config { bucket, endpoint, access_key: "minioadmin", secret_key: "minioadmin" }) } {
+                objstore.ensure_bucket()?
+                // MinIO creates a missing key on If-Match, which AWS and R2 don't.
+                objstore.conformance.all(false)?
+                objstore.drop_bucket()?
+            }
+        }
+    }
+}
