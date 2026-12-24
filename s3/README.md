@@ -1,6 +1,6 @@
-# blood-s3
+# s3
 
-S3 for [blood-objstore](https://github.com/seiflotfy/blood-objstore), ported from the Go library [axiomhq/objstore](https://github.com/axiomhq/objstore) by Axiom. It also works with MinIO, and with R2 from outside a Worker.
+S3 for [blood-objstore](../README.md), ported from the Go library [axiomhq/objstore](https://github.com/axiomhq/objstore) by Axiom. It also works with MinIO, and with R2 from outside a Worker.
 
 **Blood's TLS and crypto code has not been audited.** Don't send secrets through it in production yet.
 
@@ -15,8 +15,8 @@ You need a bucket and an access key.
    Package {
        name: "app"
        deps: [
-           Dep { name: "s3", source: .Git { url: "https://github.com/seiflotfy/blood-s3.git", tag: "v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
-           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0" }, caps: [.Clock, .Fs, .Random] },
+           Dep { name: "s3", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0", path: "s3" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
+           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
            Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
        ]
        grants: [
@@ -57,7 +57,7 @@ You should see:
 first: true, second: false
 ```
 
-The second write lost because the object had changed since `now` was read. For the other calls, see [blood-objstore](https://github.com/seiflotfy/blood-objstore#common-calls).
+The second write lost because the object had changed since `now` was read. For the other calls, see the [common calls](../README.md#common-calls).
 
 ## Use another service
 
@@ -93,7 +93,7 @@ Requests and error messages match Go's. One result differs: `put_if_match` with 
 
 ## Run the tests
 
-`blood test` needs no network. To also run the conformance checks on MinIO, start it and set its address:
+In this folder, `blood test` needs no network. To also run the conformance checks on MinIO, start it and set its address:
 
 ```sh
 OBJSTORE_TEST_S3=http://127.0.0.1:9000 blood test --timeout 60

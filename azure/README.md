@@ -1,6 +1,6 @@
-# blood-azure
+# azure
 
-Azure Blob Storage for [blood-objstore](https://github.com/seiflotfy/blood-objstore), ported from the Go library [axiomhq/objstore](https://github.com/axiomhq/objstore) by Axiom.
+Azure Blob Storage for [blood-objstore](../README.md), ported from the Go library [axiomhq/objstore](https://github.com/axiomhq/objstore) by Axiom.
 
 **Blood's TLS and crypto code has not been audited.** Don't send secrets through it in production yet.
 
@@ -15,8 +15,8 @@ You need a storage account, one of its access keys and a container.
    Package {
        name: "app"
        deps: [
-           Dep { name: "azure", source: .Git { url: "https://github.com/seiflotfy/blood-azure.git", tag: "v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
-           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0" }, caps: [.Clock, .Fs, .Random] },
+           Dep { name: "azure", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0", path: "azure" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
+           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
            Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
        ]
        grants: [
@@ -57,7 +57,7 @@ You should see:
 first: true, second: false
 ```
 
-The second write lost because the object had changed since `now` was read. For the other calls, see [blood-objstore](https://github.com/seiflotfy/blood-objstore#common-calls).
+The second write lost because the object had changed since `now` was read. For the other calls, see the [common calls](../README.md#common-calls).
 
 ## Sign in without the account key
 
@@ -79,7 +79,7 @@ A conditional write is sent again only after a 429. Go also resends after a 408 
 
 ## Run the tests
 
-`blood test` needs no network. To also run the conformance checks on Azurite with the account `objstore`, start it and set its address:
+In this folder, `blood test` needs no network. To also run the conformance checks on Azurite with the account `objstore`, start it and set its address:
 
 ```sh
 OBJSTORE_TEST_AZURE=http://127.0.0.1:10000 blood test --timeout 60

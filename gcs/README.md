@@ -1,6 +1,6 @@
-# blood-gcs
+# gcs
 
-Google Cloud Storage for [blood-objstore](https://github.com/seiflotfy/blood-objstore), ported from the Go library [axiomhq/objstore](https://github.com/axiomhq/objstore) by Axiom.
+Google Cloud Storage for [blood-objstore](../README.md), ported from the Go library [axiomhq/objstore](https://github.com/axiomhq/objstore) by Axiom.
 
 **Blood's TLS and crypto code has not been audited.** Don't send secrets through it in production yet.
 
@@ -15,8 +15,8 @@ You need a bucket and the `gcloud` command.
    Package {
        name: "app"
        deps: [
-           Dep { name: "gcs", source: .Git { url: "https://github.com/seiflotfy/blood-gcs.git", tag: "v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
-           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0" }, caps: [.Clock, .Fs, .Random] },
+           Dep { name: "gcs", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0", path: "gcs" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
+           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
            Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
        ]
        grants: [
@@ -57,7 +57,7 @@ You should see:
 first: true, second: false
 ```
 
-The second write lost because the object had changed since `now` was read. For the other calls, see [blood-objstore](https://github.com/seiflotfy/blood-objstore#common-calls).
+The second write lost because the object had changed since `now` was read. For the other calls, see the [common calls](../README.md#common-calls).
 
 ## Pick how to sign in
 
@@ -94,7 +94,7 @@ A conditional write that failed may have landed. Sent again, it finds its own ob
 
 ## Run the tests
 
-`blood test` needs no network. To also run the conformance checks on [fake-gcs-server](https://github.com/fsouza/fake-gcs-server), start it and set its address:
+In this folder, `blood test` needs no network. To also run the conformance checks on [fake-gcs-server](https://github.com/fsouza/fake-gcs-server), start it and set its address:
 
 ```sh
 OBJSTORE_TEST_GCS=http://127.0.0.1:4443 blood test --timeout 60

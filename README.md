@@ -15,7 +15,7 @@ This uses a directory, so you need no cloud account.
    Package {
        name: "app"
        deps: [
-           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0" }, caps: [.Clock, .Fs, .Random] },
+           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
        ]
    }
    ```
@@ -53,14 +53,14 @@ The second write lost because the object had changed since `now` was read.
 
 | Store | Layer | Package |
 |---|---|---|
-| Memory, for tests | `objstore.Backend.Memory` | this one |
-| A directory | `objstore.Backend.File("dir")` | this one |
-| S3, MinIO, Ceph | `s3.Bucket(config)` | [blood-s3](https://github.com/seiflotfy/blood-s3) |
-| Google Cloud Storage | `gcs.Bucket(config)` | [blood-gcs](https://github.com/seiflotfy/blood-gcs) |
-| Azure Blob Storage | `azure.Container(config)` | [blood-azure](https://github.com/seiflotfy/blood-azure) |
-| R2, inside a Cloudflare Worker | `r2.Bucket` | [blood-r2](https://github.com/seiflotfy/blood-r2) |
+| Memory, for tests | `objstore.Backend.Memory` | [objstore](objstore) |
+| A directory | `objstore.Backend.File("dir")` | [objstore](objstore) |
+| S3, MinIO, Ceph | `s3.Bucket(config)` | [s3](s3/README.md) |
+| Google Cloud Storage | `gcs.Bucket(config)` | [gcs](gcs/README.md) |
+| Azure Blob Storage | `azure.Container(config)` | [azure](azure/README.md) |
+| R2, inside a Cloudflare Worker | `r2.Bucket` | [r2](r2/README.md) |
 
-Each cloud store is its own package that depends on this one. You download only the ones you use.
+Each folder in this repo is its own package, and the cloud stores depend on `objstore`. Your app gets only the ones you add. Each store's README has a manifest to copy.
 
 ## Common calls
 
