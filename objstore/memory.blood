@@ -19,7 +19,7 @@ pub layer Backend.Memory: Backend needs { std.sys.Clock } {
         check_scope("put", key)?
         if key.is_empty() { fail Error.new("put", key, .InvalidKey) }
         let object = Stored { data: data.to_vec(), modified: now() }
-        bucket.with_try { mut b =>
+        bucket.with { mut b =>
             if !b.exists { fail Error.new("put", key, .NotFound) }
             b.objects.insert(key.clone(), move object)
         }
@@ -28,7 +28,7 @@ pub layer Backend.Memory: Backend needs { std.sys.Clock } {
         check_scope("put-if-absent", key)?
         if key.is_empty() { fail Error.new("put-if-absent", key, .InvalidKey) }
         let object = Stored { data: data.to_vec(), modified: now() }
-        bucket.with_try { mut b =>
+        bucket.with { mut b =>
             if !b.exists { fail Error.new("put-if-absent", key, .NotFound) }
             if b.objects.contains(key) { false } else {
                 b.objects.insert(key.clone(), move object)
@@ -39,7 +39,7 @@ pub layer Backend.Memory: Backend needs { std.sys.Clock } {
     fn put_if_match(key: str, data: [u8], etag: str, options: Options) -> bool fails { Error } {
         check_scope("put-if-match", key)?
         let object = Stored { data: data.to_vec(), modified: now() }
-        bucket.with_try { mut b =>
+        bucket.with { mut b =>
             if !b.exists { fail Error.new("put-if-match", key, .NotFound) }
             let same = if b.objects.get_view(key) is .Some(old) { content_etag(old.data) == etag } else { false }
             if same { b.objects.insert(key.clone(), move object) }
@@ -48,11 +48,11 @@ pub layer Backend.Memory: Backend needs { std.sys.Clock } {
     }
     fn get(key: str, options: Options) -> Vec<u8> fails { Error } {
         check_scope("get", key)?
-        bucket.with_try { mut b => find(b, "get", key)?.data.clone() }
+        bucket.with { mut b => find(b, "get", key)?.data.clone() }
     }
     fn get_range(key: str, offset: u64, length: u64, options: Options) -> Vec<u8> fails { Error } {
         check_scope("get-range", key)?
-        bucket.with_try { mut b =>
+        bucket.with { mut b =>
             let object = find(b, "get-range", key)?
             let size = object.data.len()
             if offset > size || length > size - offset { fail Error.new("get-range", key, .Range) }
@@ -61,19 +61,19 @@ pub layer Backend.Memory: Backend needs { std.sys.Clock } {
     }
     fn get_with_etag(key: str, options: Options) -> Object fails { Error } {
         check_scope("get-with-etag", key)?
-        let data = bucket.with_try { mut b => find(b, "get-with-etag", key)?.data.clone() }
+        let data = bucket.with { mut b => find(b, "get-with-etag", key)?.data.clone() }
         let etag = content_etag(data)
         Object { data, etag }
     }
     fn get_if_changed(key: str, etag: str, options: Options) -> Option<Object> fails { Error } {
         check_scope("get-if-changed", key)?
-        let data = bucket.with_try { mut b => find(b, "get-if-changed", key)?.data.clone() }
+        let data = bucket.with { mut b => find(b, "get-if-changed", key)?.data.clone() }
         let current = content_etag(data)
         if current == etag { .None } else { .Some(Object { data, etag: current }) }
     }
     fn list_page(prefix: str, after: str, limit: u64, options: Options) -> Page<str> fails { Error } {
         check_scope("list-page", prefix)?
-        let names: Vec<str> = bucket.with_try { mut b =>
+        let names: Vec<str> = bucket.with { mut b =>
             if !b.exists { fail Error.new("list-page", prefix, .NotFound) }
             [key.clone() for key in b.objects.keys_view() if key.starts_with(prefix) && key > after]
         }
@@ -82,7 +82,7 @@ pub layer Backend.Memory: Backend needs { std.sys.Clock } {
     fn list_prefixes_page(prefix: str, after: str, limit: u64, options: Options) -> Page<str> fails { Error } {
         check_scope("list-prefixes-page", prefix)?
         let names: Set<str> = Set.new()
-        bucket.with_try { mut b =>
+        bucket.with { mut b =>
             if !b.exists { fail Error.new("list-prefixes-page", prefix, .NotFound) }
             for key in b.objects.keys_view() {
                 if !key.starts_with(prefix) { continue }
@@ -94,7 +94,7 @@ pub layer Backend.Memory: Backend needs { std.sys.Clock } {
     }
     fn list_meta_page(prefix: str, after: str, limit: u64, options: Options) -> Page<ObjectMeta> fails { Error } {
         check_scope("list-meta-page", prefix)?
-        bucket.with_try { mut b =>
+        bucket.with { mut b =>
             if !b.exists { fail Error.new("list-meta-page", prefix, .NotFound) }
             let page = first_page([key.clone() for key in b.objects.keys_view() if key.starts_with(prefix) && key > after], limit)
             let items: Vec<ObjectMeta> = []
@@ -107,14 +107,14 @@ pub layer Backend.Memory: Backend needs { std.sys.Clock } {
     }
     fn delete(key: str, options: Options) fails { Error } {
         check_scope("delete", key)?
-        bucket.with_try { mut b =>
+        bucket.with { mut b =>
             if !b.exists { fail Error.new("delete", key, .NotFound) }
             let _ = b.objects.remove(key)
         }
     }
     fn delete_many(keys: [str], options: Options) fails { DeleteError } {
         if std.tasks.scope_cancelled() { fail DeleteError.all(keys, Error.new("delete-many", "", .Cancelled), true) }
-        bucket.with_try { mut b =>
+        bucket.with { mut b =>
             if !b.exists { fail DeleteError.all(keys, Error.new("delete-many", "", .NotFound), true) }
             for key in keys { let _ = b.objects.remove(key) }
         }
