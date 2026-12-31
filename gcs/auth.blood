@@ -1,4 +1,3 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
 namespace gcs
 
 const METADATA_URL: str = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"

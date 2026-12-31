@@ -1,6 +1,6 @@
 # blood-objstore
 
-Object storage with compare-and-swap for [Blood](https://github.com/anomalyco/blood), ported from the Go library [axiomhq/objstore](https://github.com/axiomhq/objstore) by Axiom.
+Object storage with compare-and-swap for [Blood](https://github.com/anomalyco/blood).
 
 You write your program once and choose where its objects live: memory, a directory, S3, Google Cloud Storage, Azure or R2.
 
@@ -15,7 +15,7 @@ This uses a directory, so you need no cloud account.
    Package {
        name: "app"
        deps: [
-           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
+           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.2", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
        ]
    }
    ```
@@ -86,16 +86,14 @@ After a failed conditional write, read the object before you try again. The writ
 1. Write a layer for the `objstore.Backend` service.
 2. Run `objstore.conformance.all()?` against it in a test, on an empty bucket.
 
-## Coming from Go
+## Good to know
 
-Names are Go's in snake case, so `PutIfMatch` is `put_if_match`. Error messages are Go's, word for word. Go and Blood programs can use the same bucket at the same time, directories included.
+- Several programs can use the same bucket at the same time, directories included.
+- Nothing limits how many writes run at once. To set a limit, wrap a store in `objstore.Backend.Gated(16)`.
+- There are no leases, write-ahead log, streaming, signed URLs, store time or pacing.
 
-Not ported: the lease, WAL and ranged-read packages, streaming, signed URLs, store time, pacing and per-object KMS key functions.
+## Problems and license
 
-To limit how many writes run at once, wrap a store in `objstore.Backend.Gated(16)`. Go does this by default, and Blood doesn't.
+Report problems in this repo. The library is based on code by Axiom, which doesn't maintain it.
 
-## Credit and license
-
-The design, the conformance checks and the error messages come from axiomhq/objstore, at commit `375518b`. Axiom has no part in this port, so report problems with it here.
-
-It is MIT licensed. The license is in [LICENSE-go-objstore](LICENSE-go-objstore).
+It is MIT licensed, see [LICENSE](LICENSE).

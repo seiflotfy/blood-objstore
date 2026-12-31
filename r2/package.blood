@@ -1,6 +1,6 @@
 Package {
     name: "r2"
-    version: "0.1.1"
-    deps: [Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "objstore" }, caps: [.Clock, .Fs, .Random] }]
+    version: "0.1.2"
+    deps: [Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.2", path: "objstore" }, caps: [.Clock, .Fs, .Random] }]
     ffi: Ffi { symbols: ["objstore_r2_*"], common: Link { c_sources: ["r2.c"] } }
 }

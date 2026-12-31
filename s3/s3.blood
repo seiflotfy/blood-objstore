@@ -1,12 +1,10 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
-
 /// S3 for `objstore`: AWS S3 and the services that speak its API, such as Cloudflare R2, MinIO and Ceph.
 namespace s3
 
 /// The most keys one DeleteObjects request may carry.
 const DELETE_BATCH: u64 = 1000
 
-/// How Go's SDK reports an empty key.
+/// What an empty key reports.
 const NO_KEY: str = "serialization failed: serialization failed: input member Key must not be empty"
 
 const XMLNS: str = "http://s3.amazonaws.com/doc/2006-03-01/"
@@ -38,7 +36,7 @@ pub struct Config {
 }
 
 /// Reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` and `AWS_ENDPOINT_URL_S3`.
-/// Go's SDK also looks in AWS's config files and asks the instance for a role. This doesn't.
+/// It doesn't look in AWS's config files or ask the instance for a role.
 pub fn Config.from_env(bucket: str) -> Config needs { std.sys.Env } fails { objstore.Error } {
     let access_key = std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? ""
     let secret_key = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? ""
@@ -74,7 +72,7 @@ pub layer Bucket(move config: Config): objstore.Backend
         let bare = etag.clone()
         while bare.starts_with("\"") { bare = bare[1..].clone() }
         while bare.ends_with("\"") { bare = bare[..bare.len() - 1].clone() }
-        // No object has an empty ETag. MinIO would take one for no condition and overwrite, which Go's version allows.
+        // No object has an empty ETag. MinIO would take one for no condition and overwrite.
         if bare.is_empty() { return false }
         // Ceph compares the header with the bare value, and AWS accepts either.
         let sent = if config.quote_etags { "\"$bare\"" } else { bare }
@@ -247,7 +245,7 @@ struct Request {
     once: bool = false
 }
 
-/// Why a request failed. `text` reads as Go's SDK would put it.
+/// Why a request failed. `text` goes into the error message.
 struct Failure {
     kind: objstore.Kind = .Other
     status: u16 = 0
@@ -255,7 +253,7 @@ struct Failure {
     text: str = ""
 }
 
-/// Whether Go's SDK would send the request again after this answer.
+/// Whether to send the request again after this answer.
 fn retryable(status: u16, code: str) -> bool {
     match status { 429 | 500 | 502 | 503 | 504 => return true, _ => () }
     match code {
@@ -387,7 +385,7 @@ fn refused(operation: str, status: u16, headers: http.ClientHeaders, body: [u8])
         message = status_text(status)
         code = message.replace(" ", "")
     }
-    // Go's SDK has types for these, which print without "api error".
+    // These are reported without "api error".
     let typed = match operation {
         "GetObject" => code == "NoSuchKey" || code == "InvalidObjectState",
         "ListObjectsV2" => code == "NoSuchBucket",
@@ -402,7 +400,7 @@ fn refused(operation: str, status: u16, headers: http.ClientHeaders, body: [u8])
     Attempt { failure: Failure { status, code, text }, again }
 }
 
-/// Go's name for a status. Blood's has none for 412 and others for the rest here.
+/// The name of a status. `http.reason` has none for 412 and other ones for the rest here.
 fn status_text(status: u16) -> str {
     match status {
         412 => "Precondition Failed",

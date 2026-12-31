@@ -1,4 +1,3 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
 namespace s3
 
 fn signature(token: str, method: str, path: str, query: str, headers: [(str, str)], body: str) -> str {
@@ -17,7 +16,7 @@ fn signature(token: str, method: str, path: str, query: str, headers: [(str, str
     proof[proof.find("Signature=") ?? 0..].clone()
 }
 
-test "signatures match Go's SDK" {
+test "signatures match the AWS SDK's" {
     let host = ("host", "examplebucket.s3.amazonaws.com")
     assert signature("", "GET", "/test.txt", "", [host.clone(), ("range", "bytes=0-9")], "")
         == "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
@@ -27,7 +26,7 @@ test "signatures match Go's SDK" {
         == "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
 }
 
-test "signatures match Go's SDK for escaped keys, encryption and temporary credentials" {
+test "signatures match the AWS SDK's for escaped keys, encryption and temporary credentials" {
     let host = ("host", "127.0.0.1:9000")
     let kms = ("x-amz-server-side-encryption", "aws:kms")
     let key = ("x-amz-server-side-encryption-aws-kms-key-id", "key a")

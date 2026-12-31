@@ -1,7 +1,6 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
 namespace objstore
 
-/// A bucket in the directory `dir`, one file per object. Go's file store can use the same directory at the
+/// A bucket in the directory `dir`, one file per object. Several processes can use the same directory at the
 /// same time.
 ///
 /// A write is synced to disk before it returns. An ETag is the hex SHA-256 of the content, so `put_if_match` and
@@ -221,7 +220,8 @@ priv fn sync_published(dir: str, durable: std.sync.Mutex<Set<str>>, path: str)
     durable.with { mut d => for each in chain { let _ = d.insert(each.clone()) } }
 }
 
-/// Go's locks for one key: a shared one on the bucket and an exclusive one on the key's stripe, one of 256.
+/// The locks for one key: a shared one on the bucket and an exclusive one on the key's stripe, one of 256. Every program
+/// that uses the directory has to take the same ones, so don't change their names.
 priv linear struct KeyLock {
     bucket: std.os.Fd
     stripe: std.os.Fd

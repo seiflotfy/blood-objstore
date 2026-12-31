@@ -1,4 +1,3 @@
-// Partly ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
 namespace objstore.memory_tests
 
 test "Backend.Memory conforms" {

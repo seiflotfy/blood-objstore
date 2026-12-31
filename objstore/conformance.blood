@@ -1,5 +1,3 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
-
 /// What every `Backend` must do. Run `conformance.all` in a test of your own backend, on an empty bucket.
 namespace objstore.conformance
 

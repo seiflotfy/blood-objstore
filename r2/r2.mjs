@@ -1,5 +1,5 @@
-// Runs a Blood WebAssembly module with a Worker's R2 bucket binding. Ported from
-// https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
+// Runs a Blood WebAssembly module with a Worker's R2 bucket binding.
+// Copyright 2026 Axiom, Inc. MIT license: https://github.com/seiflotfy/blood-objstore/blob/main/r2/LICENSE
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();

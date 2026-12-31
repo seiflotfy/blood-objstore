@@ -1,5 +1,3 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
-
 /// Google Cloud Storage for `objstore`, over its JSON API.
 ///
 /// An ETag here is the object's generation, not the ETag of the HTTP answer, because generations are what Cloud Storage
@@ -162,7 +160,7 @@ const MEDIA: str = "alt=media"
 const NO_OBJECT: str = "storage: object doesn't exist: "
 const NO_BUCKET: str = "storage: bucket doesn't exist: "
 
-/// Why a request failed. `text` reads as Go's client would put it.
+/// Why a request failed. `text` goes into the error message.
 struct Failure {
     kind: objstore.Kind = .Other
     /// 0 if no answer came.
@@ -200,7 +198,7 @@ struct Request {
 /// Whether to send `method` again after `status`, where 0 stands for no answer.
 ///
 /// A write that failed may have landed. Sent again, a conditional one would then find itself and report a won race as
-/// lost, which Go's version does. A 429 is safe, since it means that nothing was written.
+/// lost. A 429 is safe, since it means that nothing was written.
 fn retryable(method: http.Method, status: u16) -> bool {
     match method {
         .Post => status == 429,
@@ -317,7 +315,7 @@ struct ApiCause {
     reason: str
 }
 
-/// An error answer as Go's client prints it, which doesn't look into the answer to a `download`.
+/// The text for an error answer. The answer to a `download` is quoted as it is.
 fn api_error(status: u16, body: [u8], download: bool) -> str {
     let raw = "googleapi: got HTTP response code $status with body: ${std.text.from_utf8_slice(body) ?? "(not text)"}"
     if download { return raw }
@@ -346,7 +344,7 @@ fn object_path(config: Config, key: str) -> str fails { Failure } {
     path
 }
 
-/// Refuses the names Cloud Storage has no object for, as Go's SDK does. In a URL they would mean the bucket's own paths.
+/// Refuses the names Cloud Storage has no object for. In a URL they would mean the bucket's own paths.
 fn check_key(key: str) fails { Failure } {
     if key.is_empty() { fail Failure { kind: .InvalidKey, text: "storage: object name is empty" } }
     if key == "." || key == ".." { fail Failure { kind: .InvalidKey, text: "storage: object name \"$key\" is not valid" } }
@@ -364,7 +362,7 @@ fn is_generation(etag: str) -> bool { (std.num.parse_i64(etag) ?? 0) > 0 }
 
 /// Writes `key` in one request. `generation` is the one to replace, "0" for none, or empty for whatever is there.
 ///
-/// ponytail: Go sends 16 MB and more in pieces and can carry on after a failure. Here the caller starts again.
+/// ponytail: one request at any size, so after a failure the caller starts again. Resumable uploads would carry on.
 fn upload(config: Config, key: str, data: [u8], generation: str, options: objstore.Options)
     needs { Auth, http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
     check_key(key)?

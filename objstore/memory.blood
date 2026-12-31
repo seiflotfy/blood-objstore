@@ -1,4 +1,3 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
 namespace objstore
 
 priv struct Stored {
@@ -149,7 +148,7 @@ priv fn first_page(move names: Vec<str>, limit: u64) -> Page<str> {
 // Calling the clock straight from the layer fails to compile in Blood 0.0.19 (`unsigned_dep`).
 priv fn now() -> std.time.Timestamp needs { std.sys.Clock } { std.sys.Clock.wall() }
 
-/// Fails if the caller's task scope was cancelled, as Go's backends do for a cancelled context.
+/// Fails if the caller's task scope was cancelled.
 priv fn check_scope(op: str, key: str) fails { Error } {
     if std.tasks.scope_cancelled() { fail Error.new(op, key, .Cancelled) }
 }

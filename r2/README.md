@@ -1,6 +1,6 @@
 # r2
 
-Cloudflare R2 for [blood-objstore](../README.md), from inside a Worker. Ported from the Go library [axiomhq/objstore](https://github.com/axiomhq/objstore) by Axiom.
+Cloudflare R2 for [blood-objstore](../README.md), from inside a Worker.
 
 Your Blood code runs as WebAssembly and uses the Worker's own bucket binding, so it needs no access keys. Outside a Worker, use [s3](../s3/README.md#use-another-service).
 
@@ -15,8 +15,8 @@ This Worker counts its visits in R2. You need `wasm-ld` (`brew install lld`) and
    Package {
        name: "app"
        deps: [
-           Dep { name: "r2", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "r2" }, caps: [.Clock, .Fs, .Random], allow_ffi: true },
-           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
+           Dep { name: "r2", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.2", path: "r2" }, caps: [.Clock, .Fs, .Random], allow_ffi: true },
+           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.2", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
        ]
        ffi: Ffi { symbols: ["visit"] }
    }
@@ -81,7 +81,7 @@ This Worker counts its visits in R2. You need `wasm-ld` (`brew install lld`) and
 6. Build and start it:
 
    ```sh
-   curl -o src/r2.mjs https://raw.githubusercontent.com/seiflotfy/blood-objstore/v0.1.1/r2/r2.mjs
+   curl -o src/r2.mjs https://raw.githubusercontent.com/seiflotfy/blood-objstore/v0.1.2/r2/r2.mjs
    blood pkg lock
    blood build app --target wasm32-unknown-unknown --emit cdylib -o src/app.wasm
    npx wrangler dev
@@ -93,6 +93,7 @@ Open the address it prints. The page says `Visit 1`, then counts up. `wrangler d
 
 - Call `instantiate` once per request, as above. Calls on one instance run one after the other.
 - A failed write is never sent again, and it may still have landed. Read the object to see.
+- A call can't be cancelled while it waits for R2.
 - `drop_bucket` always fails, and `ensure_bucket` only checks that the bucket answers. A binding can't create or delete buckets.
 - Blood code waits for R2 through [JavaScript Promise Integration](https://github.com/WebAssembly/js-promise-integration), so the runtime has to have it. Cloudflare's `workerd` does.
 
@@ -100,18 +101,14 @@ It has been tested on Cloudflare's local runtime, never on a deployed Worker.
 
 ## Run the tests
 
-In this folder, `blood test` checks what the package asks for and how it reads the answers. To run Go's tests on a real local bucket:
+In this folder, `blood test` checks what the package asks for and how it reads the answers. To run the other tests, on a real local bucket:
 
 ```sh
 cd testdata && npm ci && npm test
 ```
 
-## Coming from Go
+## Problems and license
 
-Operations, error messages and limits match Go's. Go also checks that a cancelled read releases its body. That test isn't here, because Blood can't be cancelled while it waits for R2.
+Report problems in this repo. The library is based on code by Axiom, which doesn't maintain it.
 
-## Credit and license
-
-The design, the error messages and most of the tests come from axiomhq/objstore, at commit `375518b`. Axiom has no part in this port, so report problems with it here.
-
-It is MIT licensed. The license is in [LICENSE-go-objstore](LICENSE-go-objstore).
+It is MIT licensed, see [LICENSE](LICENSE).

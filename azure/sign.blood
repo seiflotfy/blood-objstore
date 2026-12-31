@@ -1,4 +1,3 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
 namespace azure
 
 /// The `Authorization` header of one request, by Azure's Shared Key scheme.

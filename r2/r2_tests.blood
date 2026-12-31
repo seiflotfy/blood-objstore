@@ -1,4 +1,3 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
 namespace r2.tests
 
 service Log { fn calls() -> Vec<str> }
@@ -21,7 +20,7 @@ fn object(key: str) -> r2.Listed { r2.Listed { key: key.clone(), size: 5, upload
 
 fn kind<T>(r: Result<T, objstore.Error>) -> Option<objstore.Kind> { if r is .Err(e) { .Some(e.kind) } else { .None } }
 
-test "each operation asks for what Go's does" {
+test "each operation asks for the right thing" {
     let answers: Vec<r2.Answer> = [
         r2.Answer {}, r2.Answer {}, r2.Answer { missing: true }, r2.Answer { etag: "e", data: [120] },
         r2.Answer { unchanged: true, etag: "e" }, r2.Answer { data: [120, 121] }, r2.Answer {},

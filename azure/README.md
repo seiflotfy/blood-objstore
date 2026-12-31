@@ -1,6 +1,6 @@
 # azure
 
-Azure Blob Storage for [blood-objstore](../README.md), ported from the Go library [axiomhq/objstore](https://github.com/axiomhq/objstore) by Axiom.
+Azure Blob Storage for [blood-objstore](../README.md).
 
 **Blood's TLS and crypto code has not been audited.** Don't send secrets through it in production yet.
 
@@ -15,8 +15,8 @@ You need a storage account, one of its access keys and a container.
    Package {
        name: "app"
        deps: [
-           Dep { name: "azure", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "azure" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
-           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
+           Dep { name: "azure", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.2", path: "azure" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
+           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.2", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
            Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
        ]
        grants: [
@@ -69,13 +69,8 @@ Microsoft Entra ID tokens don't work yet.
 
 - To list everything, call `objstore.list`. Azure can't start a listing at a key, so each `list_page` reads every page before it again.
 - For an emulator such as Azurite, allow plain HTTP and private addresses on the client: `.with_allow_http(true).with_allow_private_ips(true)`.
+- A conditional write is sent again only after a 429. If it fails another way, it may still have landed, so read the blob to see who won.
 - It has been tested on Azurite, never against Azure.
-
-## Coming from Go
-
-Error messages match Go's, except that a range outside the blob gets a shorter one, and URLs in messages escape `+`, `&` and `=`.
-
-A conditional write is sent again only after a 429. Go also resends after a 408 or a 5xx. By then the write may have landed, so it finds its own blob and reports a race you won as lost.
 
 ## Run the tests
 
@@ -85,8 +80,8 @@ In this folder, `blood test` needs no network. To also run the conformance check
 OBJSTORE_TEST_AZURE=http://127.0.0.1:10000 blood test --timeout 60
 ```
 
-## Credit and license
+## Problems and license
 
-The design, the error messages and most of the tests come from axiomhq/objstore, at commit `375518b`. Axiom has no part in this port, so report problems with it here.
+Report problems in this repo. The library is based on code by Axiom, which doesn't maintain it.
 
-It is MIT licensed. The license is in [LICENSE-go-objstore](LICENSE-go-objstore).
+It is MIT licensed, see [LICENSE](LICENSE).

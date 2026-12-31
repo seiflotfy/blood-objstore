@@ -1,6 +1,6 @@
 # s3
 
-S3 for [blood-objstore](../README.md), ported from the Go library [axiomhq/objstore](https://github.com/axiomhq/objstore) by Axiom. It also works with MinIO, and with R2 from outside a Worker.
+S3 for [blood-objstore](../README.md). It also works with MinIO, and with R2 from outside a Worker.
 
 **Blood's TLS and crypto code has not been audited.** Don't send secrets through it in production yet.
 
@@ -15,8 +15,8 @@ You need a bucket and an access key.
    Package {
        name: "app"
        deps: [
-           Dep { name: "s3", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "s3" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
-           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
+           Dep { name: "s3", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.2", path: "s3" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
+           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.2", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
            Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
        ]
        grants: [
@@ -74,10 +74,10 @@ Blood's HTTP client refuses plain `http://` and private addresses. For an emulat
 
 `with_read_chunk_bytes(262_144)` makes downloads of 1 MB and more 1.6 to 2.1 times as fast.
 
-| Read from a local server | Blood's default | With 256 KB reads | Go |
-|---|---|---|---|
-| 1 MB | 285 µs | 178 µs | 210 µs |
-| 8 MB | 2.05 ms | 0.96 ms | 0.96 ms |
+| Read from a local server | Blood's default | With 256 KB reads |
+|---|---|---|
+| 1 MB | 285 µs | 178 µs |
+| 8 MB | 2.05 ms | 0.96 ms |
 
 Measured on an Apple M4 with Blood 0.0.19.
 
@@ -86,10 +86,7 @@ Measured on an Apple M4 with Blood 0.0.19.
 - A conditional write is sent once. If it fails, read the object to see who won.
 - Credentials come from the environment or from your own code. AWS config files and instance roles don't work yet.
 - MinIO creates a missing key on `put_if_match`, which S3 doesn't.
-
-## Coming from Go
-
-Requests and error messages match Go's. One result differs: `put_if_match` with an empty ETag returns `false`. In Go, MinIO overwrites the object.
+- `put_if_match` with an empty ETag always returns `false`.
 
 ## Run the tests
 
@@ -99,8 +96,8 @@ In this folder, `blood test` needs no network. To also run the conformance check
 OBJSTORE_TEST_S3=http://127.0.0.1:9000 blood test --timeout 60
 ```
 
-## Credit and license
+## Problems and license
 
-The design, the error messages and most of the tests come from axiomhq/objstore, at commit `375518b`. Axiom has no part in this port, so report problems with it here.
+Report problems in this repo. The library is based on code by Axiom, which doesn't maintain it.
 
-It is MIT licensed. The license is in [LICENSE-go-objstore](LICENSE-go-objstore).
+It is MIT licensed, see [LICENSE](LICENSE).

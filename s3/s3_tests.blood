@@ -1,4 +1,3 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
 namespace s3.tests
 
 /// Gives `replies` in order, and the last one from then on. The stub below it records the requests.
@@ -400,8 +399,7 @@ fn message_of(op: str, status: u16, code: str) -> str needs { std.sys.Clock, std
     }
 }
 
-test "errors read as Go's do" {
-    // Copied from what Go's package printed for the same answers.
+test "errors name the operation, the key and the cause" {
     let of = "RequestID: RID, HostID: HID"
     for (op, status, code, want) in [
         ("get", 404u16, "NoSuchKey", "store: get k: store: object not found: operation error S3: GetObject, https response error StatusCode: 404, $of, NoSuchKey: msg & more"),

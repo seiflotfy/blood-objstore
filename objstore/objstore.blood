@@ -1,5 +1,3 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
-
 /// One object-storage bucket with compare-and-swap. A `Backend` layer picks the store, and the functions here
 /// work on whichever one is provided.
 namespace objstore
@@ -7,7 +5,7 @@ namespace objstore
 /// The largest `limit` for `list_page`, `list_meta_page` and `list_prefixes_page`: S3's own page size.
 pub const MAX_LIST_PAGE: u64 = 1000
 
-/// Go's largest offset, which stores reject ranges beyond.
+/// The largest signed 64-bit number. Stores reject ranges beyond it.
 const MAX_OFFSET: u64 = 9_223_372_036_854_775_807
 
 @derive(Copy, Eq, Show)
@@ -29,7 +27,7 @@ pub enum Kind {
     Other
 }
 
-/// Go's text for each kind.
+/// How an error message names each kind.
 pub fn Kind.text(k: Kind) -> str {
     match k {
         .NotFound => "store: object not found"
@@ -46,7 +44,7 @@ pub fn Kind.text(k: Kind) -> str {
 @derive(Eq)
 pub struct Error {
     pub kind: Kind
-    /// Names the operation and the key, as in Go: `store: get a/b: store: object not found`.
+    /// Names the operation and the key: `store: get a/b: store: object not found`.
     pub message: str
     /// A conditional write whose object is visible but not proven durable. Retrying the same write settles it.
     pub landed: bool = false
@@ -56,7 +54,7 @@ impl Show for Error {
     fn show(e: Error, mut out: str) { out.push(e.message) }
 }
 
-/// A failure of `op` on `key`, with Go's wording.
+/// A failure of `op` on `key`.
 pub fn Error.new(op: str, key: str, kind: Kind) -> Error { Error.because(op, key, kind, kind.text()) }
 
 /// `Error.new` with its own explanation.
@@ -91,7 +89,7 @@ pub fn DeleteError.all(keys: [str], error: Error, unattempted: bool) -> DeleteEr
     DeleteError { failures }
 }
 
-/// How to run one request. Go carries these in its context.
+/// How to run one request.
 @derive(Eq)
 pub struct Options {
     /// Skip `Backend.Paced` and `Backend.Gated`: for lease heartbeats and log commits.
@@ -308,7 +306,7 @@ pub fn check_conditional_writes() needs { Backend, std.sys.Random } fails { Erro
     }
 }
 
-/// Lets at most `limit` writes and deletes run at once, except urgent ones. Go's default is 16.
+/// Lets at most `limit` writes and deletes run at once, except urgent ones.
 pub layer Backend.Gated(limit: u64): Backend needs { Backend } {
     let slots: std.sync.Semaphore = std.sync.Semaphore.new(limit)
     fn put(key: str, data: [u8], options: Options) fails { Error } {

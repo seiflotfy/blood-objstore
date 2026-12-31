@@ -1,5 +1,3 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
-
 /// A Cloudflare Worker's R2 bucket binding for `objstore`, without credentials or HTTP.
 ///
 /// It works only in WebAssembly, started by `r2.mjs`. Native programs reach R2 with the `s3` package.

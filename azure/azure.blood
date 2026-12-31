@@ -1,5 +1,3 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
-
 /// Azure block blobs for `objstore`.
 ///
 /// Azure's listings can't start at a key. A page after some key reads every page before it, so prefer the whole
@@ -143,7 +141,7 @@ fn Target.of(config: Config) -> Target fails { objstore.Error } {
 
 fn bad_config(why: str) -> objstore.Error { objstore.Error { kind: .Other, message: "azure/blob: $why" } }
 
-/// Why a request failed. `text` reads as Go's SDK would put it.
+/// Why a request failed. `text` goes into the error message.
 struct Failure {
     kind: objstore.Kind = .Other
     /// 0 if no answer came.
@@ -152,7 +150,7 @@ struct Failure {
     text: str
 }
 
-/// `f` as `op` on `key` reports it. Go adds this once for each function the failure passes through.
+/// `f` as `op` on `key` reports it. Each operation that the failure passes through adds its own.
 fn Failure.at(f: Failure, op: str, key: str) -> Failure {
     let known: Option<objstore.Kind> = match f.status {
         403 => .Some(.AccessDenied),
@@ -190,7 +188,7 @@ fn send(target: Target, request: Request) -> http.ClientResponse
             .Err(e) => e,
         }
         // A conditional write that failed may have landed. Sent again, it would find itself and report a won race as
-        // lost, which Go's version does. A 429 is safe, since it means that nothing was written.
+        // lost. A 429 is safe, since it means that nothing was written.
         let again = match failed.status {
             429 => true,
             0 | 408 | 500 | 502 | 503 | 504 => !request.conditional,
@@ -263,7 +261,7 @@ fn refused(method: str, url: str, status: u16, headers: http.ClientHeaders, body
     Failure { status, code, text: "$method $url\n$line\nRESPONSE $status: $status $reason\n$label\n$line\n$said\n$line\n" }
 }
 
-/// Go's name for a status. Blood's has none for 412 and others for the rest here.
+/// The name of a status. `http.reason` has none for 412 and other ones for the rest here.
 fn status_text(status: u16) -> str {
     match status {
         412 => "Precondition Failed",

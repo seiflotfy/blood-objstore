@@ -1,4 +1,4 @@
-// Runs the exports of worker/worker.blood. Ported from https://github.com/axiomhq/objstore at 375518b.
+// Runs the exports of worker/worker.blood.
 import { instantiate } from "./r2.mjs";
 import module from "./test.wasm";
 

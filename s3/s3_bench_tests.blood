@@ -1,7 +1,4 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
-//
-// These run without a network: a stub answers at once, so they time this package's own work. Go's
-// `BenchmarkGetRange` also counts a round trip to a local server.
+// These run without a network: a stub answers at once, so they time this package's own work.
 namespace s3.s3_bench
 
 /// Reads `size` bytes from a stub with `length` as their Content-Length.

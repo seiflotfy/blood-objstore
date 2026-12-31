@@ -1,6 +1,6 @@
 # gcs
 
-Google Cloud Storage for [blood-objstore](../README.md), ported from the Go library [axiomhq/objstore](https://github.com/axiomhq/objstore) by Axiom.
+Google Cloud Storage for [blood-objstore](../README.md).
 
 **Blood's TLS and crypto code has not been audited.** Don't send secrets through it in production yet.
 
@@ -15,8 +15,8 @@ You need a bucket and the `gcloud` command.
    Package {
        name: "app"
        deps: [
-           Dep { name: "gcs", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "gcs" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
-           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
+           Dep { name: "gcs", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.2", path: "gcs" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
+           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.2", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
            Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
        ]
        grants: [
@@ -76,21 +76,19 @@ On a Google Cloud machine, tokens come over plain HTTP from a private address, w
 
 ## What to know
 
-- An upload is always one request. Go splits uploads of 16 MB and more, and can resume them.
+- An upload is always one request, however large. If it fails, it starts from the beginning.
 - Google allows about one write a second to the same object.
 - The ETag is the object's generation number.
 
-## Coming from Go
+## When a request is sent again
 
-Error messages match Go's. Retries differ on purpose:
+| Request | Sent again after |
+|---|---|
+| Read or list | 408, 429, a 5xx, or no answer |
+| Write | 429 |
+| Delete | 429, or no answer |
 
-| Request | Blood sends it again after | Go sends it again after |
-|---|---|---|
-| Conditional write | 429 | 408, 429 and 5xx |
-| Plain write | 429 | nothing |
-| Delete | 429, or no answer | nothing |
-
-A conditional write that failed may have landed. Sent again, it finds its own object and reports a race you won as lost.
+A write that failed may have landed. Sent again, a conditional write would find its own object and report a race you won as lost. Read the object to see who won.
 
 ## Run the tests
 
@@ -100,8 +98,8 @@ In this folder, `blood test` needs no network. To also run the conformance check
 OBJSTORE_TEST_GCS=http://127.0.0.1:4443 blood test --timeout 60
 ```
 
-## Credit and license
+## Problems and license
 
-The design, the error messages and most of the tests come from axiomhq/objstore, at commit `375518b`. Axiom has no part in this port, so report problems with it here.
+Report problems in this repo. The library is based on code by Axiom, which doesn't maintain it.
 
-It is MIT licensed. The license is in [LICENSE-go-objstore](LICENSE-go-objstore).
+It is MIT licensed, see [LICENSE](LICENSE).

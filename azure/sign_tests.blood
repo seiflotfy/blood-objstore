@@ -1,10 +1,9 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
 namespace azure
 
-test "signatures match those of Go's SDK" {
+test "signatures match those of Azure's SDK" {
     let key = "b2Jqc3RvcmUtZW11bGF0b3Itbm90LXNlY3JldA=="
     let target = Target.of(Config { url: "http://127.0.0.1:19558/objstore/ok", account: "objstore", key })?
-    // Requests that Go sent to a recording server.
+    // Requests that the SDK sent to a recording server.
     assert authorization(target, "GET", "/objstore/ok/k", "", [
         ("x-ms-date", "Wed, 23 Dec 2026 22:19:40 GMT"), ("x-ms-range", "bytes=10-29"), ("x-ms-version", "2026-12-06"),
     ], 0) == "SharedKey objstore:XJLIAu/DxL4DVOZQ678Qs7vLVkHRvx5/66fXLRjDv/I="

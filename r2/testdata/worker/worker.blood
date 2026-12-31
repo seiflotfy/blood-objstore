@@ -1,6 +1,4 @@
-// Ported from https://github.com/axiomhq/objstore at 375518b. MIT license, see LICENSE-go-objstore.
-
-/// Go's tests of its R2 store. `worker.mjs` runs each export with a real local binding, or one that misbehaves.
+/// Tests of the R2 store. `worker.mjs` runs each export with a real local binding, or one that misbehaves.
 /// A failed check traps, which rejects the call.
 namespace worker
 
@@ -97,7 +95,7 @@ fn unsupported_operations() needs { objstore.Backend } fails { objstore.Error } 
     assert kind(try objstore.get("kms-refused")) == .Some(.NotFound)
 }
 
-/// Not in Go: names and sizes that JSON or the copies in and out could spoil.
+/// Names and sizes that JSON or the copies in and out could spoil.
 fn round_trips() needs { objstore.Backend } fails { objstore.Error } {
     let big: Vec<u8> = Vec.filled(5_000_000, 7)
     big[4_999_999] = 9
