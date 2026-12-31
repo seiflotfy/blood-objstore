@@ -30,7 +30,7 @@ pub layer Auth.Default(move path: str): Auth needs { http.Client, std.sys.Clock,
     let held: std.sync.Mutex<Held> = std.sync.Mutex.new(Held { token: "", until: 0 })
     fn token() -> str fails { objstore.Error } {
         // The lock also makes everyone wait for one renewal instead of each asking for their own.
-        held.with_try { mut h =>
+        held.with { mut h =>
             if h.token.is_empty() || std.sys.Clock.now() >= h.until {
                 let grant = fetch_token(path)?
                 h.token = grant.access_token.clone()

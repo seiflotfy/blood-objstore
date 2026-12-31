@@ -15,8 +15,8 @@ You need a bucket and the `gcloud` command.
    Package {
        name: "app"
        deps: [
-           Dep { name: "gcs", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0", path: "gcs" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
-           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
+           Dep { name: "gcs", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "gcs" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
+           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
            Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
        ]
        grants: [

@@ -15,8 +15,8 @@ This Worker counts its visits in R2. You need `wasm-ld` (`brew install lld`) and
    Package {
        name: "app"
        deps: [
-           Dep { name: "r2", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0", path: "r2" }, caps: [.Clock, .Fs, .Random], allow_ffi: true },
-           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.0", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
+           Dep { name: "r2", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "r2" }, caps: [.Clock, .Fs, .Random], allow_ffi: true },
+           Dep { name: "objstore", source: .Git { url: "https://github.com/seiflotfy/blood-objstore.git", tag: "v0.1.1", path: "objstore" }, caps: [.Clock, .Fs, .Random] },
        ]
        ffi: Ffi { symbols: ["visit"] }
    }
@@ -81,7 +81,7 @@ This Worker counts its visits in R2. You need `wasm-ld` (`brew install lld`) and
 6. Build and start it:
 
    ```sh
-   curl -o src/r2.mjs https://raw.githubusercontent.com/seiflotfy/blood-objstore/v0.1.0/r2/r2.mjs
+   curl -o src/r2.mjs https://raw.githubusercontent.com/seiflotfy/blood-objstore/v0.1.1/r2/r2.mjs
    blood pkg lock
    blood build app --target wasm32-unknown-unknown --emit cdylib -o src/app.wasm
    npx wrangler dev
