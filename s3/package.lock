@@ -14,10 +14,10 @@ Lock {
     LockedDep {
       name: "objstore"
       url: "https://github.com/seiflotfy/blood-objstore.git"
-      version: "0.1.1"
-      ref: "refs/tags/v0.1.1"
-      commit: "7fa86566a13784ccc07db7a7947d991499b82e8d"
-      hash: "blake3:c21440164f99dd88f319b2b9f90baaadc510395e8565971697fab45c7c8a1a0e"
+      version: "0.1.2"
+      ref: "refs/tags/v0.1.2"
+      commit: "30508ecc5acb69d13f04af369a36976656361d55"
+      hash: "blake3:360a71fd7a1872ff8e4237a4f210c0ca8848560ffa8e3015c319e4e760e3437f"
       path: "objstore"
       caps: [.Clock, .Fs, .Random]
     }
